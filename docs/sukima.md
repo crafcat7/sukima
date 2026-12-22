@@ -1,7 +1,8 @@
 # Host uploads
 
-[StageRing](../src/sukima.h) coordinates one producer and one consumer
-using two timeline semaphores. The caller supplies the Vulkan device,
+[StageRing](../src/sukima.h) coordinates one producer and one consumer.
+Use `init` for two timelines or [`initBinary`](#binary-synchronization) for
+binary semaphores and fences. The caller supplies the Vulkan device,
 buffers, queues and recorded command buffers. Start with the
 [two-slot example](../README.md#host-uploads).
 
@@ -13,7 +14,7 @@ ticket for that slot is `t - depth`.
 
 | Operation | Wait for | Signal |
 | --- | --- | --- |
-| CPU prepares the staging slot | Prior `ready` | |
+| CPU prepares the staging slot | Prior upload (timeline `ready` or upload fence) | |
 | Transfer reads staging and overwrites the device slot | Prior `consumed` | `ready(t)` |
 | Compute reads the device slot | `ready(t)` | `consumed(t)` |
 
@@ -44,6 +45,45 @@ second slot also allows the next transfer to overlap the previous compute.
   The destructor drains outstanding work. Keep the device and the caller's
   resources alive until the ring is destroyed.
 
+### Binary synchronization
+
+Choose `initBinary` if either `timelineSemaphore` or `synchronization2` is
+unavailable or disabled. The ring uses Vulkan 1.0 synchronization for its
+entire lifetime.
+
+```cpp
+sukima::StageRing ring;
+check(ring.initBinary(device, transferQueue, computeQueue, 2,
+                      sukima::StageRing::PairCompute));
+```
+
+Each slot owns two binary semaphores and an upload fence. The upload
+signals `ready`, the consumer waits for it and signals `consumed`, and
+the next upload to that slot waits for `consumed`. This last wait still
+applies after a drain. The CPU waits only on the slot's upload fence
+when recycling staging memory. All per-slot storage is allocated at
+initialization.
+
+When consumers have been submitted, `drain` adds one empty submission
+to the consumer queue with a shared completion fence. It waits for that
+fence and outstanding upload fences in one `vkWaitForFences` call. After
+a timeout, `drain` or the next `acquire` finishes the same wait. If the
+final drain fails during destruction, the ring falls back to waiting for
+its queues to idle.
+
+With Vulkan 1.3 headers the default build includes both backends. To link
+against a loader that lacks `vkQueueSubmit2` or `vkWaitSemaphores`, define
+`SUKIMA_BINARY_ONLY` consistently in every translation unit before including
+`sukima.h`. Headers older than Vulkan 1.3 select this configuration
+automatically. Only `initBinary` is available in this configuration.
+`initExternal` requires the caller's timeline semaphores.
+
+If you use `VK_NO_PROTOTYPES`, declare the Vulkan entry points before
+including the header. Both builds need `vkCreateSemaphore`,
+`vkDestroySemaphore`, `vkCreateFence`, `vkDestroyFence`, `vkResetFences`,
+`vkWaitForFences`, `vkQueueSubmit` and `vkQueueWaitIdle`. The default build
+also uses `vkQueueSubmit2` and `vkWaitSemaphores`.
+
 ### Submission modes
 
 `Immediate` submits each upload and its consumer right away. One slot
@@ -51,8 +91,8 @@ is sufficient. Two slots allow the next transfer to overlap the previous
 computation on separate queues.
 
 `PairCompute` submits each upload immediately and holds the first consumer
-until its partner arrives. The two consumers keep separate wait and signal
-tickets in a single `vkQueueSubmit2` call. Use at least two slots.
+until its partner arrives. The two consumers keep separate waits and signals
+in a single `vkQueueSubmit2` or `vkQueueSubmit` call. Use at least two slots.
 
 ```cpp
 check(ring.init(device, transferQueue, computeQueue, 2,

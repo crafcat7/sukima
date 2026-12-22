@@ -12,6 +12,12 @@
 
 using Ring = sukima::StageRing;
 
+#ifdef SUKIMA_BINARY_ONLY
+static const uint32_t api = VK_API_VERSION_1_0;
+#else
+static const uint32_t api = VK_API_VERSION_1_3;
+#endif
+
 struct SukimaTensor2D
 {
   uint32_t offset;
@@ -47,7 +53,11 @@ static void replay(vk::Device device, vk::Queue copy, vk::Queue compute,
                    uint32_t *data, Ring::Mode mode)
 {
   Ring ring;
+#ifdef SUKIMA_BINARY_ONLY
+  check(ring.initBinary(device, copy, compute, 2, mode));
+#else
   check(ring.init(device, copy, compute, 2, mode));
+#endif
 
   // Two staging slots, two device slots and a separate output per job.
   uint32_t *out = data + 4 * words;
@@ -62,6 +72,11 @@ static void replay(vk::Device device, vk::Queue copy, vk::Queue compute,
         }
 
       check(ring.submit(uploads[slot], work[job]));
+      if (api == VK_API_VERSION_1_0 && job == 2)
+        {
+          // Flush an odd tail, then reuse both slots across the drain.
+          check(ring.drain());
+        }
     }
 
   check(ring.drain());
@@ -90,11 +105,12 @@ static void replay(vk::Device device, vk::Queue copy, vk::Queue compute,
 static bool run(vk::PhysicalDevice gpu, const std::vector<uint32_t>& code,
                 bool split)
 {
-  if (gpu.getProperties().apiVersion < VK_API_VERSION_1_3)
+  if (gpu.getProperties().apiVersion < api)
     {
       return false;
     }
 
+#ifndef SUKIMA_BINARY_ONLY
   auto features = gpu.getFeatures2<vk::PhysicalDeviceFeatures2,
                                    vk::PhysicalDeviceVulkan12Features,
                                    vk::PhysicalDeviceVulkan13Features>();
@@ -103,6 +119,7 @@ static bool run(vk::PhysicalDevice gpu, const std::vector<uint32_t>& code,
     {
       return false;
     }
+#endif
 
   const auto families = gpu.getQueueFamilyProperties();
   uint32_t compute = UINT32_MAX;
@@ -130,12 +147,14 @@ static bool run(vk::PhysicalDevice gpu, const std::vector<uint32_t>& code,
   {
     {{}, compute, 1, &priority}, {{}, copy, 1, &priority}
   };
+  vk::DeviceCreateInfo info({}, copy == UINT32_MAX ? 1 : 2, queues);
+#ifndef SUKIMA_BINARY_ONLY
   vk::PhysicalDeviceVulkan12Features f12;
   vk::PhysicalDeviceVulkan13Features f13;
   f12.setTimelineSemaphore(true).setPNext(&f13);
   f13.setSynchronization2(true);
-  vk::DeviceCreateInfo info({}, copy == UINT32_MAX ? 1 : 2, queues);
   info.pNext = &f12;
+#endif
 #ifdef SUKIMA_TEST_SPLIT
   vk::PhysicalDeviceShaderSplitBarrierFeaturesEXT barrier;
   const char *extension = VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME;
@@ -294,7 +313,7 @@ try
       throw std::runtime_error("Truncated SPIR-V file");
     }
 
-  vk::ApplicationInfo app("sukima", 1, nullptr, 0, VK_API_VERSION_1_3);
+  vk::ApplicationInfo app("sukima", 1, nullptr, 0, api);
   auto instance = vk::createInstanceUnique({{}, &app});
   bool tested = false;
   for (auto gpu : instance->enumeratePhysicalDevices())
