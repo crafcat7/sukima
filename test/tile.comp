@@ -1,0 +1,58 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#ifdef SUKIMA_TEST_LAYOUT
+// Decode the source word and swizzle columns within each padded row.
+#  define SUKIMA_LOAD(src, i) ((src)[i] >> 8)
+#  define SUKIMA_SHARED_INDEX(i, cols, stride) \
+    ((i) / (cols) * (stride) + ((i) % (cols) ^ ((i) / (cols) & 3u)))
+#endif
+#include "sukima.glsl"
+
+// 117 elements need two rounds with 64 lanes and leave 11 of 128 idle.
+#ifdef SUKIMA_TEST_LAYOUT
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 4) in;
+#else
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 2) in;
+#endif
+layout(binding = 0, std430) readonly buffer Input { uint src[]; };
+layout(binding = 1, std430) writeonly buffer Output { uint dst[]; };
+layout(push_constant) uniform Params { SukimaTensor2D tensor; };
+
+shared uint tile[3 + 9 * 16];
+
+void main()
+{
+  int row = int(gl_WorkGroupID.y) * 9 - 1;
+  int col = int(gl_WorkGroupID.x) * 13 - 2;
+  SUKIMA_TILE(t, uint, 9, 13);
+  if (row >= 0 && col >= 0 && row + 9 <= tensor.rows && col + 13 <= tensor.cols)
+    {
+      SUKIMA_PREFETCH_FULL(t, src, tensor, row, col);
+    }
+  else
+    {
+      SUKIMA_PREFETCH(t, src, tensor, row, col);
+    }
+
+#ifdef SUKIMA_TEST_LAYOUT
+  SUKIMA_COMMIT_AT(t, tile, 3, 16);
+#else
+  SUKIMA_COMMIT(t, tile);
+#endif
+
+  SUKIMA_BARRIER_ARRIVE();
+  uint base = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 117;
+  SUKIMA_BARRIER_WAIT();
+
+  // Read a different invocation's data, including the zero-filled halo.
+  for (uint i = gl_LocalInvocationIndex; i < 117; i += SUKIMA_THREADS)
+    {
+      uint j = (i + 37) % 117;
+#ifdef SUKIMA_TEST_LAYOUT
+      dst[base + j] = tile[3 + (j / 13) * 16 + ((j % 13) ^ ((j / 13) % 4))];
+#else
+      dst[base + j] = tile[j] >> 8;
+#endif
+    }
+}
