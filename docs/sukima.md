@@ -1,144 +1,113 @@
 # Host uploads
 
-[StageRing](../src/sukima.h) coordinates one producer and one consumer
-using Vulkan 1.0 core binary semaphores and fences. The caller supplies the
-Vulkan device, buffers, queues and recorded command buffers. Start with the
-[two-slot example](../README.md#host-uploads).
+[StageRing](../src/sukima.h) coordinates uploads and compute with Vulkan 1.0
+binary semaphores and fences. Start with the
+[two-slot example](../README.md#host-uploads). In the snippets below,
+`check` stops on any result other than `VK_SUCCESS`.
 
 ## Stage ring
 
-Both queues can use the same handle. Ticket numbers start at 1.
-Ticket `t` uses slot `(t - 1) % depth`. In the default mode each slot owns
-two binary semaphores and a fence. One extra fence covers consumer work
-on `drain`. Up to four slots fit in the ring itself. Larger rings allocate
-storage during initialization. The submission path needs no heap allocation.
+The caller owns the device, queues, buffers and recorded commands. Serialize
+host access to the ring and queues. Both queues can use the same handle.
+
+Each job pairs an upload with a consumer. Ticket numbers start at 1 and
+continue across drains. Ticket `t` uses slot `(t - 1) % depth`. In the
+default `Immediate` mode, the CPU can refill a staging slot as soon as its
+upload finishes, even if compute is still reading the device slot.
 
 | Operation | Wait for | Signal |
 | --- | --- | --- |
-| CPU prepares the staging slot | Prior `done[slot]` | |
-| Transfer reads staging and overwrites the device slot | Prior `consumed[slot]` (when `t > depth`) | `ready[slot]`, `done[slot]` |
-| Compute reads the device slot | `ready[slot]` | `consumed[slot]` |
+| CPU fills staging slot | Previous `done[slot]` on reuse | |
+| Upload writes device slot | Previous `consumed[slot]` on reuse | `ready[slot]`, `done[slot]` |
+| Compute reads device slot | `ready[slot]` | `consumed[slot]` |
 
-The two reuse points matter even at depth one. The CPU can prepare the
-next input while the GPU is still reading the previous device slot. A
-second slot also allows the next transfer to overlap the previous compute.
+In this mode, each slot owns two semaphores and a fence. A separate fence
+covers `drain`. Up to four slots fit in the ring. Larger rings allocate
+storage at initialization. The ring makes no heap allocations on submit.
 
-- Serialize host calls and access to both queues. Record executable primary
-  command buffers for their respective queue families. For different families,
-  use concurrent sharing on the device slots or record the required
-  [ownership transfers](https://docs.vulkan.org/guide/latest/synchronization_examples.html)
-  in both directions.
-- `acquire` reserves one slot. It releases the staging range and upload
-  command for reuse. The previous consumer can still be running. Keep its
-  command buffer, descriptors and output alive and unchanged until retired.
-  Use separate staging and device storage. Flush noncoherent host writes.
-- `submit` accepts one upload and its consumer. Put the final slot read
-  in that consumer. Semaphore waits use `ALL_COMMANDS`. The caller handles
-  dependencies between consumers and any unrelated GPU readers.
-- `drain` cancels a bare acquisition, submits buffered work and waits
-  for submitted jobs. Check the return value of all three operations.
-  Both `acquire` and `drain` accept a timeout in nanoseconds, defaulting to
-  `UINT64_MAX`. Zero polls the fences and can still submit buffered work.
-  A timed-out `acquire` leaves the slot unreserved. Retry a timed-out
-  `drain` without resubmitting the final job. For host readback, record a
-  shader-write to host-read barrier and invalidate noncoherent memory.
-- After a queue submission error, drain and recreate the ring. A failed
-  batch can be reported by `acquire` or `drain`. Draining again waits for
-  successful submissions only. It does not replay a failed batch.
-- Keep the device and caller resources alive through destruction. The
-  destructor tries to drain outstanding work. If that fails, it calls
-  `vkQueueWaitIdle` on the affected queues. If completion still cannot be
-  established, it leaves potentially live Vulkan objects allocated. Use
-  explicit `drain` calls to handle errors before destroying the ring.
+1. `acquire(slot)` reserves a slot and makes its staging range and upload
+   command buffer reusable. Keep staging and device storage separate.
+   Flush noncoherent host writes before submitting.
+2. `submit(upload, work)` accepts two executable primary command buffers.
+   Record each for its queue family. Put the last read of the device slot
+   in `work`. Semaphore waits use `ALL_COMMANDS`. The caller handles
+   dependencies between consumers and any other readers.
+3. `drain()` cancels an unused reservation, submits buffered work and waits
+   for completion. Keep consumer commands, descriptors and outputs alive
+   and unchanged until then. For host readback, record a shader-write to
+   host-read barrier and invalidate noncoherent memory.
 
-### Submission modes
+For different queue families, use concurrent sharing on the device slots
+or record [ownership transfers](https://docs.vulkan.org/guide/latest/synchronization_examples.html)
+in both directions. With `VK_NO_PROTOTYPES`, supply the Vulkan 1.0 semaphore
+and fence functions, `vkQueueSubmit` and `vkQueueWaitIdle`.
 
-| Mode | Minimum slots | When consumers start |
+## Submission modes
+
+Choose the mode in `init`. `Immediate` needs at least one slot. All other
+modes need at least two.
+
+- `Immediate` submits each upload and consumer immediately.
+- `PairCompute` submits each upload immediately and queues two consumers
+  on every second `submit`.
+- `Batch` and `BatchEarly` submit a full group on the next `acquire`.
+  With two or three slots both start uploads immediately and group
+  consumers by slot count.
+
+With four or more internal slots, choose `Batch` to reduce queue calls
+or `BatchEarly` to start compute while the CPU prepares more input.
+
+| Mode | Shared queue | Separate queues |
 | --- | --- | --- |
-| `Immediate` (default) | 1 | Each `submit` queues one upload and its consumer. |
-| `PairCompute` | 2 | Each upload starts immediately. Every second `submit` queues both consumers in one call. |
-| `Batch` | 2 | The next `acquire` queues a full group. A final `drain` can attach its fence directly to the last group. |
+| `Batch` | Group up to four uploads and their consumers in one call | Submit up to four consumers per call |
+| `BatchEarly` | Submit consumers in pairs | Submit the first consumer alone, then up to three per call |
 
-Call `drain` before waiting for results or signals from buffered work, even
-if the final group is full. Keep the recorded commands and ranges valid
-until reuse.
+On a shared queue, `Batch` sends two records in one call. The uploads
+signal one semaphore and the consumers wait on it. The first slot's
+fence protects the group because slots are reused in order. Each slot
+needs one semaphore and one fence, with no extra drain fence.
+
+On separate queues, each consumer waits on its own upload. With exactly
+four slots, `Batch` holds the fourth upload until `acquire` or `drain` so it
+can share the final fence. `BatchEarly` always starts uploads immediately.
+
+Call `drain` before waiting for buffered work, even when a group is full.
+When `drain` submits the last group or an unpaired consumer, its fence
+covers reuse of those slots. Only external producers still need a release
+signal for each of them.
+
+## Known batch length
+
+For an idle internal `Batch` or `BatchEarly` ring, call `beginBatch(count)`
+before the first `acquire` to limit the number of jobs. Omit it for an
+open-ended stream.
 
 ```cpp
-check(ring.init(device, transfer, compute, 4, sukima::StageRing::Batch));
-```
-
-With two or three slots, `Batch` starts uploads immediately and groups
-consumers by slot count. With four or more internal slots it times the
-first host fill from `acquire` to `submit`. A successful `drain` allows a
-new choice. A timeout preserves the current schedule.
-
-| First fill | Shared queue | Separate queues |
-| --- | --- | --- |
-| Below threshold | Up to four uploads and their consumers in one queue call | Up to four consumers per call |
-| At or above threshold | Immediate uploads, two consumers per call | Immediate uploads, first consumer alone, then up to three per call |
-
-The default threshold is 16 µs. The measurement includes host scheduling
-delays and has no information about GPU time or transfer size. Set
-`ring.setBatchThreshold(ns)` before the first `acquire` to change it.
-Use `0` to start uploads early or `UINT64_MAX` to favor groups of four.
-Both settings skip the timing measurement.
-
-On a shared queue a group of uploads signals one semaphore. The consumers
-wait on it in the second record of the same submission. The first slot's
-fence protects the whole group because slots are reacquired in order.
-
-On separate queues each consumer waits on its own upload. Several staging
-slots can share a host fence without delaying the first consumer until
-the last upload finishes. With four slots and a fast fill, the first
-three uploads start immediately. The fourth waits for `acquire` or `drain`
-so a final group can use the drain fence. With a slow fill, the next
-`acquire` submits the first consumer before the CPU fills the second slot.
-
-The drain fence can cover an incomplete upload range and replace release
-signals in the final internal group. After a timeout the ring checks the
-pending fence before reusing those slots and uses individual upload fences
-until that drain retires. External producers always receive their release
-signals.
-
-### Known batch length
-
-Call `beginBatch(count)` on an idle internal `Batch` ring to bound the
-number of jobs before the next successful `drain`. Each upload and consumer
-pair counts as one job. Omit the call for streams of unknown length.
-
-```cpp
+sukima::StageRing ring;
+check(ring.init(device, transfer, compute, 4, sukima::StageRing::BatchEarly));
 check(ring.beginBatch(count));
-for (uint32_t i = 0; i < count; ++i)
-  {
-    uint32_t slot;
-    check(ring.acquire(slot));
-    fill(slot, i);
-    check(ring.submit(uploads[slot], jobs[i].compute[slot]));
-  }
-check(ring.drain());
 ```
 
-The bound must be positive and fit in the remaining ticket range. An
-extra `acquire` at the bound returns `VK_ERROR_INITIALIZATION_FAILED`.
-You can drain early. A timeout keeps the bound in effect. A successful
-drain clears it, even if no jobs were submitted.
+Use the [upload loop](../README.md#host-uploads) with four slots and record
+`work[i]` for device slot `i % 4`. The bound must be positive and fit in the
+remaining 64-bit ticket range. An extra `acquire` at the bound returns
+`VK_ERROR_INITIALIZATION_FAILED`. A successful `drain` clears the bound,
+even if you stop early. A timeout preserves it.
 
-Only slots that can be written again within the bound need a `consumed`
-signal. Once all remaining uploads fit in the ring, the drain fence can
-also cover their staging ranges. On separate queues the ring can submit
-up to four final consumers together, each waiting on its own upload.
-For eight jobs in four slots on the early-upload schedule, the consumer
-calls cover job 1, jobs 2–4 and jobs 5–8. Only the first four jobs signal
-reuse. If you drain early, the next individual uploads to those slots
-consume any outstanding release signals.
+Only slots that can be overwritten within the bound need a `consumed`
+signal. Once the remaining uploads fit in the ring, the drain fence can
+also cover their staging ranges. For eight jobs on separate queues, the
+example above submits consumers in groups of 1, 3 and 4. Only jobs 1–4
+signal reuse. If you drain early, the next uploads to those slots wait
+on any outstanding releases.
 
-### External producer
+## External producer
 
-When migrating from timeline semaphores, replace the two handles passed
-to `initExternal` with two arrays of `depth` distinct, initially unsignaled
-binary semaphores. Keep them alive until the ring and producer finish.
-All modes support external uploads. `Batch` groups only consumers and
-does not accept a batch bound.
+Pass two arrays of `depth` binary semaphores to `initExternal`. All handles
+must be distinct and initially unsignaled. The ring borrows the semaphores.
+Keep them alive until both the ring and producer finish. All modes support
+external uploads. Both batch modes group up to four consumers, limited by
+the slot count. External rings do not support `beginBatch`.
 
 ```cpp
 sukima::StageRing ring;
@@ -156,16 +125,31 @@ for (const auto& job : jobs)
 check(ring.drain());
 ```
 
-`enqueue_external_write` stands for application code. On this path
-`acquire` reserves a slot without waiting on a staging fence. It may
-submit a full consumer batch. When `ticket > depth`, the producer must wait
-for `released[slot]` before overwriting that slot, then signal `available[slot]`
-after the write. Queue that signal before calling `submit`. The consumer waits
-on `available[slot]` and signals `released[slot]` on completion.
+`acquire` reserves a slot without waiting for a staging fence.
+Implement `enqueue_external_write` to wait on `released[slot]` before
+reuse and signal `available[slot]` after writing. Queue that signal before
+`submit`. The consumer waits on `available[slot]` and always signals
+`released[slot]`. Keep submissions in ticket order across all sources.
 
-The host cannot wait on a binary semaphore directly. After a consumer
-submission failure, `drain()` retires only successfully submitted consumers.
-The caller must retire any unconsumed external producer work. Keep
-producer submissions in ticket order, including when multiple sources
-supply data. The application handles ownership transfers and checks the
-producer's I/O status.
+The host cannot wait directly on binary semaphores. The caller handles
+ownership transfers, producer I/O errors and any external work left
+without a consumer after a failed submission.
+
+## Timeouts and errors
+
+Check every return value. `acquire` and `drain` take a timeout in
+nanoseconds, defaulting to `UINT64_MAX`. Zero polls the fences. Either
+call can submit buffered work before waiting.
+
+- After `acquire` returns `VK_TIMEOUT`, retry `acquire`. No slot was reserved.
+- After `drain` returns `VK_TIMEOUT`, retry `drain`. It waits on the same
+  fences without resubmitting work. Until it succeeds, `acquire`, `submit`
+  and `beginBatch` return `VK_ERROR_INITIALIZATION_FAILED`.
+- After a queue submission error, drain and recreate the ring. A buffered
+  submission can fail during `acquire` or `drain`. Retrying `drain` waits
+  only for successful submissions.
+
+Keep the device and resources alive through destruction. The destructor
+attempts to drain outstanding work and falls back to `vkQueueWaitIdle`
+on error. If completion remains uncertain, it leaves potentially live
+Vulkan objects allocated.

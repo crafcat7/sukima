@@ -1,4 +1,4 @@
-// Deterministic submission failures and timeouts without inducing a device loss.
+// Exercise submission failures and timeouts without losing a real device.
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include <cstdio>
@@ -45,7 +45,6 @@ static bool fail_marker = false;
 static uint64_t sent = 0, queued = 0, waited_ready = 0, waited_consumed = 0;
 static uint64_t batch_limit = 0;
 static uint32_t calls = 0;
-static uint32_t batches = 0;
 static VkResult wait_result = VK_SUCCESS;
 static uint32_t depth = 2;
 static bool check_order = false;
@@ -59,7 +58,7 @@ static void reset_counters(uint32_t slots = 2, bool ordered = false)
     external_mode = false;
     sent = queued = waited_ready = waited_consumed = 0;
     batch_limit = 0;
-    calls = batches = 0;
+    calls = 0;
 }
 
 template<typename T>
@@ -85,7 +84,7 @@ static VkResult vkCreateSemaphore(VkDevice, const VkSemaphoreCreateInfo* info,
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
 
-    // Each slot owns two consecutive handles, ready then consumed.
+    // Individual uploads use consecutive ready and consumed handles.
     CHECK(live_semaphores < kMaxHandles && !sems[live_semaphores].alive);
     sems[live_semaphores++].alive = true;
     *out = VkSemaphore(uintptr_t(live_semaphores));
@@ -133,7 +132,6 @@ static VkResult vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo*
     CHECK(queue == compute || queue == tx);
     CHECK(count ? count <= 4 && info : f && !info);
     ++calls;
-    batches += count;
     if (fail_submit == queue || (!count && fail_marker))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
 
@@ -159,8 +157,8 @@ static VkResult vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo*
         CHECK(*copy.pSignalSemaphores == *work.pWaitSemaphores);
         const uint32_t first = uint32_t(sent % depth);
         const uint32_t ready = index_of(*copy.pSignalSemaphores);
-        CHECK(ready == 2 * first && sems[ready].alive && !sems[ready].signaled);
-        CHECK(f == &fences[first + 1]);
+        CHECK(ready == first && sems[ready].alive && !sems[ready].signaled);
+        CHECK(f == &fences[first]);
         CHECK(copy.commandBufferCount && copy.commandBufferCount <= 4 &&
               copy.commandBufferCount <= depth);
         CHECK(copy.commandBufferCount == work.commandBufferCount);
@@ -268,13 +266,22 @@ static VkResult vkQueueWaitIdle(VkQueue queue)
 #include "sukima.h"
 using Ring = sukima::StageRing;
 
+static void submit(Ring& ring, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        uint32_t slot;
+        CHECK(ring.acquire(slot) == VK_SUCCESS);
+        CHECK(ring.submit(cmd, cmd) == VK_SUCCESS);
+    }
+}
+
 // Distinct handles expose a swapped pair, a dropped tail or a replayed job.
 static void test_order(Ring::Mode mode, uint32_t slots, VkQueue producer)
 {
     reset_counters(slots, true);
     Ring ring;
     CHECK(ring.init(device, producer, compute, slots, mode) == VK_SUCCESS);
-    ring.setBatchThreshold(UINT64_MAX);
     uint64_t drained = 0;
     for (uint64_t i = 1; i <= 11; ++i)
     {
@@ -315,10 +322,10 @@ static void test_pairs()
     CHECK(ring.acquire(slot) == VK_SUCCESS && slot == 1);
     CHECK(ring.drain(0) == VK_TIMEOUT);  // Cancel the empty reservation and flush job 5 once.
     CHECK(ring.drain() == VK_SUCCESS && waited_consumed == 5);
-    CHECK(calls == 8 && batches == 10);
+    CHECK(calls == 8 && !sems[1].signaled && sems[3].signaled);
     CHECK(ring.acquire(slot, 0) == VK_SUCCESS && slot == 1);
     CHECK(ring.submit(cmd, cmd) == VK_SUCCESS);
-    CHECK(ring.drain() == VK_SUCCESS && waited_consumed == 6);
+    CHECK(ring.drain() == VK_SUCCESS && waited_consumed == 6 && !sems[3].signaled);
 }
 
 static void test_failed_pair(bool cancel)
@@ -327,7 +334,7 @@ static void test_failed_pair(bool cancel)
     Ring ring;
     uint32_t slot;
     CHECK(ring.init(device, tx, compute, 2, Ring::PairCompute) == VK_SUCCESS);
-    CHECK(ring.acquire(slot) == VK_SUCCESS && ring.submit(cmd, cmd) == VK_SUCCESS);
+    submit(ring, 1);
     CHECK(ring.acquire(slot) == VK_SUCCESS);
     fail_submit = tx;
     CHECK(ring.submit(cmd, cmd) == VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -356,7 +363,6 @@ static void test_batch()
     uint32_t slot;
     CHECK(ring.init(device, tx, compute, 1, Ring::Batch) != VK_SUCCESS);
     CHECK(ring.init(device, tx, compute, depth, Ring::Batch) == VK_SUCCESS);
-    ring.setBatchThreshold(UINT64_MAX);
     for (unsigned i = 0; i < depth; ++i)
     {
         CHECK(ring.acquire(slot) == VK_SUCCESS && slot == i);
@@ -368,8 +374,7 @@ static void test_batch()
     for (uint32_t i = 0; i < 2 * depth; ++i)
         CHECK(!sems[i].signaled);
     CHECK(ring.drain() == VK_SUCCESS && calls == 5 && waited_consumed == depth);
-    for (unsigned i = 0; i < depth; ++i)
-        CHECK(ring.acquire(slot) == VK_SUCCESS && ring.submit(cmd, cmd) == VK_SUCCESS);
+    submit(ring, depth);
     CHECK(ring.acquire(slot, 0) == VK_TIMEOUT && queued == 8);
     CHECK(ring.acquire(slot) == VK_SUCCESS && slot == 0 && calls == 10);
     CHECK(ring.submit(cmd, cmd) == VK_SUCCESS);
@@ -382,8 +387,7 @@ static void test_failed_batch()
     Ring ring;
     uint32_t slot;
     CHECK(ring.init(device, tx, compute, 2, Ring::Batch) == VK_SUCCESS);
-    for (int i = 0; i < 2; ++i)
-        CHECK(ring.acquire(slot) == VK_SUCCESS && ring.submit(cmd, cmd) == VK_SUCCESS);
+    submit(ring, 2);
     fail_submit = compute;
     CHECK(ring.acquire(slot) == VK_ERROR_OUT_OF_HOST_MEMORY && queued == 0);
     fail_submit = VK_NULL_HANDLE;
@@ -399,7 +403,6 @@ static void test_upload_fences()
     Ring ring;
     uint32_t slot;
     CHECK(ring.init(device, tx, compute, depth, Ring::Batch) == VK_SUCCESS);
-    ring.setBatchThreshold(UINT64_MAX);
     for (unsigned i = 0; i < 12; ++i)
     {
         const bool wait = i == 4 || i == 7 || i == 8;
@@ -418,10 +421,10 @@ static void test_upload_fences()
     // consumer fence until we can safely reuse these staging ranges.
     CHECK(ring.drain(0) == VK_TIMEOUT && queued == 12 && calls == 15);
     CHECK(!fences[1].pending && fences[0].ticket == 12);
-    CHECK(ring.acquire(slot, 0) == VK_TIMEOUT);
-    CHECK(ring.acquire(slot) == VK_SUCCESS && slot == 0);
-    CHECK(waited_ready == 8 && waited_consumed == 12);
+    CHECK(ring.acquire(slot, 0) == VK_ERROR_INITIALIZATION_FAILED);
     CHECK(ring.drain() == VK_SUCCESS && calls == 15);
+    CHECK(waited_ready == 8 && waited_consumed == 12);
+    CHECK(ring.acquire(slot, 0) == VK_SUCCESS && slot == 0);
 }
 
 // The first upload has its own fence. Each group of three then uses two
@@ -431,8 +434,7 @@ static void test_early_fences()
     reset_counters(4, true);
     Ring ring;
     uint32_t slot;
-    CHECK(ring.init(device, tx, compute, depth, Ring::Batch) == VK_SUCCESS);
-    ring.setBatchThreshold(0);
+    CHECK(ring.init(device, tx, compute, depth, Ring::BatchEarly) == VK_SUCCESS);
     const uint64_t ready[] = {0, 0, 0, 0, 1, 3, 3, 4, 6, 6, 7};
     for (uint64_t i = 0; i < 11; ++i)
     {
@@ -444,37 +446,33 @@ static void test_early_fences()
         CHECK(ring.submit(command(i + 1, true), command(i + 1, false)) == VK_SUCCESS);
         CHECK(sent == i + 1 && queued == (i ? 1 + (i - 1) / 3 * 3 : 0));
     }
-    // Upload 11 starts a new consumer group. Upload 10's release
-    // cannot protect its device slot after a timed-out drain.
     CHECK(ring.drain(0) == VK_TIMEOUT && queued == 11);
     CHECK(!fences[3].pending && fences[0].ticket == 11);
-    for (uint64_t i = 12; i <= 14; ++i)
+    CHECK(ring.acquire(slot) == VK_ERROR_INITIALIZATION_FAILED);
+    CHECK(ring.drain() == VK_SUCCESS && waited_consumed == 11);
+
+    // The first consumer of the next batch starts alone again.
+    for (uint64_t i = 12; i <= 13; ++i)
     {
-        CHECK(ring.acquire(slot) == VK_SUCCESS);
+        CHECK(ring.acquire(slot, 0) == VK_SUCCESS);
         CHECK(ring.submit(command(i, true), command(i, false)) == VK_SUCCESS);
     }
-    CHECK(ring.acquire(slot, 0) == VK_TIMEOUT);
-    CHECK(ring.acquire(slot) == VK_SUCCESS && slot == 2 && waited_consumed == 11);
-    CHECK(ring.submit(command(15, true), command(15, false)) == VK_SUCCESS);
-    CHECK(ring.drain() == VK_SUCCESS && waited_consumed == 15);
+    CHECK(queued == 12);
+    CHECK(ring.drain() == VK_SUCCESS && waited_consumed == 13);
 }
 
 // Only slots that will be overwritten within the bound need a release.
 // Change both the length and the starting slot across drains.
-static void test_bound(uint32_t slots, VkQueue producer)
+static void test_bound(uint32_t slots, VkQueue producer, Ring::Mode mode)
 {
     reset_counters(slots, true);
     Ring ring;
     uint32_t slot;
-    CHECK(ring.beginBatch(1) == VK_ERROR_INITIALIZATION_FAILED);
-    CHECK(ring.init(device, producer, compute, slots, Ring::Batch) == VK_SUCCESS);
-    CHECK(ring.beginBatch(0) == VK_ERROR_INITIALIZATION_FAILED);
-    CHECK(ring.beginBatch(1) == VK_SUCCESS && ring.drain() == VK_SUCCESS);
+    CHECK(ring.init(device, producer, compute, slots, mode) == VK_SUCCESS);
     uint64_t done = 0;
     const uint32_t sizes[] = {1, slots, slots + 1, 2 * slots, 2 * slots + 1};
     for (uint32_t count : sizes)
     {
-        ring.setBatchThreshold(count & 1 ? UINT64_MAX : 0);
         batch_limit = done + count;
         CHECK(ring.beginBatch(count) == VK_SUCCESS);
         CHECK(ring.beginBatch(count + 1) == VK_ERROR_INITIALIZATION_FAILED);
@@ -495,7 +493,6 @@ static void test_bound(uint32_t slots, VkQueue producer)
         for (uint32_t i = 0; i < 2 * slots; ++i)
             CHECK(!sems[i].signaled);
     }
-    CHECK(ring.beginBatch(UINT64_MAX) == VK_ERROR_INITIALIZATION_FAILED);
 }
 
 // Stop early, then wrap through slots released by the shorter batch.
@@ -505,24 +502,25 @@ static void test_short_batch()
     reset_counters(4);
     Ring ring;
     uint32_t slot;
-    CHECK(ring.init(device, tx, compute, depth, Ring::Batch) == VK_SUCCESS);
-    ring.setBatchThreshold(0);
+    CHECK(ring.beginBatch(1) == VK_ERROR_INITIALIZATION_FAILED);
+    CHECK(ring.init(device, tx, compute, depth, Ring::BatchEarly) == VK_SUCCESS);
+    CHECK(ring.beginBatch(0) == VK_ERROR_INITIALIZATION_FAILED);
+    CHECK(ring.beginBatch(1) == VK_SUCCESS && ring.drain() == VK_SUCCESS);
+
     batch_limit = 8;
     CHECK(ring.beginBatch(8) == VK_SUCCESS);
-    for (uint32_t i = 0; i < 5; ++i)
-        CHECK(ring.acquire(slot) == VK_SUCCESS && ring.submit(cmd, cmd) == VK_SUCCESS);
+    submit(ring, 5);
     CHECK(ring.drain(0) == VK_TIMEOUT && ring.beginBatch(4) == VK_ERROR_INITIALIZATION_FAILED);
     CHECK(ring.drain() == VK_SUCCESS && waited_consumed == 5);
     CHECK(!sems[1].signaled && sems[3].signaled && sems[5].signaled && sems[7].signaled);
 
+    CHECK(ring.beginBatch(UINT64_MAX) == VK_ERROR_INITIALIZATION_FAILED);
     batch_limit = 9;
     CHECK(ring.beginBatch(4) == VK_SUCCESS);
     for (uint32_t i = 0; i < 4; ++i)
     {
         CHECK(ring.acquire(slot) == VK_SUCCESS && ring.submit(cmd, cmd) == VK_SUCCESS);
-        CHECK(fences[slot + 1].pending == (i >= 2));  // Individual fences after timeout.
-        if (i == 1)
-            CHECK(ring.drain(0) == VK_TIMEOUT);
+        CHECK(!fences[slot + 1].pending);
     }
     CHECK(ring.drain() == VK_SUCCESS && waited_consumed == 9);
     for (uint32_t i = 0; i < 2 * depth; ++i)
@@ -535,7 +533,7 @@ static void test_short_batch()
 
     // A failed consumer leaves the last upload without either fence.
     CHECK(ring.beginBatch(1) == VK_SUCCESS);
-    CHECK(ring.acquire(slot) == VK_SUCCESS && ring.submit(cmd, cmd) == VK_SUCCESS);
+    submit(ring, 1);
     fail_submit = compute;
     CHECK(ring.drain() == VK_ERROR_OUT_OF_HOST_MEMORY && waited_ready == 11);
     fail_submit = VK_NULL_HANDLE;
@@ -550,9 +548,7 @@ static void test_failed_upload(bool draining)
     Ring ring;
     uint32_t slot;
     CHECK(ring.init(device, tx, compute, depth, Ring::Batch) == VK_SUCCESS);
-    ring.setBatchThreshold(UINT64_MAX);
-    for (unsigned i = 0; i < 8; ++i)
-        CHECK(ring.acquire(slot) == VK_SUCCESS && ring.submit(cmd, cmd) == VK_SUCCESS);
+    submit(ring, 8);
     CHECK(sent == 7 && queued == 4);
     fail_submit = tx;
     CHECK((draining ? ring.drain() : ring.acquire(slot)) == VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -562,80 +558,23 @@ static void test_failed_upload(bool draining)
     CHECK(ring.acquire(slot) != VK_SUCCESS);
 }
 
-// A one-upload tail has only the consumer fence. Keep that fence available
-// to drain even when another acquisition has already waited for it.
-static void test_partial_batch(bool fail)
+// Retry a failed producer marker without replaying the rejected consumer.
+static void test_failed_marker_retry()
 {
     reset_counters(4);
     Ring ring;
     uint32_t slot;
     CHECK(ring.init(device, tx, compute, depth, Ring::Batch) == VK_SUCCESS);
-    ring.setBatchThreshold(UINT64_MAX);
-    CHECK(ring.acquire(slot) == VK_SUCCESS && ring.submit(cmd, cmd) == VK_SUCCESS);
+    submit(ring, 1);
     CHECK(!fences[1].pending);
-    if (fail)
-    {
-        fail_submit = compute;
-        fail_marker = true;
-        CHECK(ring.drain() == VK_ERROR_OUT_OF_HOST_MEMORY && calls == 3);
-        fail_submit = VK_NULL_HANDLE;
-        fail_marker = false;
-        CHECK(ring.drain(0) == VK_TIMEOUT && calls == 4 && fences[1].pending);
-        CHECK(ring.drain() == VK_SUCCESS && calls == 4 && waited_ready == 1 && !queued);
-        CHECK(ring.acquire(slot) != VK_SUCCESS);
-    }
-    else
-    {
-        CHECK(ring.drain(0) == VK_TIMEOUT && calls == 2);
-        for (uint32_t i = 1; i < depth; ++i)
-        {
-            CHECK(ring.acquire(slot, 0) == VK_SUCCESS && slot == i);
-            CHECK(ring.submit(cmd, cmd) == VK_SUCCESS);
-        }
-        CHECK(ring.acquire(slot, 0) == VK_TIMEOUT);
-        CHECK(ring.acquire(slot) == VK_SUCCESS && slot == 0 && waited_consumed == 1);
-        CHECK(ring.submit(cmd, cmd) == VK_SUCCESS);
-        CHECK(ring.drain(0) == VK_TIMEOUT && queued == 5);
-        CHECK(ring.drain() == VK_SUCCESS && waited_consumed == 5 && calls == 8);
-    }
-}
-
-// A group keeps its schedule until a successful drain. Early consumers'
-// release signals must survive a whole intervening shared-queue batch.
-static void test_switch(VkQueue producer)
-{
-    reset_counters(4, true);
-    Ring ring;
-    CHECK(ring.init(device, producer, compute, depth, Ring::Batch) == VK_SUCCESS);
-    const uint32_t early = producer == compute ? 2u : 1u;
-    ring.setBatchThreshold(0);
-    for (uint64_t i = 1; i <= 13; ++i)
-    {
-        uint32_t slot;
-        CHECK(ring.acquire(slot) == VK_SUCCESS && slot == (i - 1) % depth);
-        CHECK(ring.submit(command(i, true), command(i, false)) == VK_SUCCESS);
-        if (i == 1)
-            ring.setBatchThreshold(UINT64_MAX);
-        if (i <= 4)
-            CHECK(sent == i && queued == (i <= early ? 0u : early));
-        if (i == 4)
-        {
-            CHECK(ring.drain() == VK_SUCCESS && calls == 6);
-            CHECK(sems[1].signaled && sems[3].signaled == (early == 2));
-            CHECK(!sems[5].signaled && !sems[7].signaled);
-        }
-        if (i == 8)
-        {
-            CHECK(sent == (producer == compute ? 4u : 7u) && queued == 4);
-            CHECK(ring.drain() == VK_SUCCESS && waited_consumed == 8);
-            ring.setBatchThreshold(0);
-        }
-        if (i == 8 + early)
-            CHECK(sent == i && queued == 8 && !sems[1].signaled && !sems[3].signaled);
-        if (i == 12)
-            CHECK(sent == i && queued == 8 + early);
-    }
-    CHECK(ring.drain() == VK_SUCCESS && waited_consumed == 13);
+    fail_submit = compute;
+    fail_marker = true;
+    CHECK(ring.drain() == VK_ERROR_OUT_OF_HOST_MEMORY && calls == 3);
+    fail_submit = VK_NULL_HANDLE;
+    fail_marker = false;
+    CHECK(ring.drain(0) == VK_TIMEOUT && calls == 4 && fences[1].pending);
+    CHECK(ring.drain() == VK_SUCCESS && calls == 4 && waited_ready == 1 && !queued);
+    CHECK(ring.acquire(slot) != VK_SUCCESS);
 }
 
 // A shared queue retires all ranges in a group through its first slot.
@@ -645,8 +584,7 @@ static void test_shared_batch(uint32_t slots)
     Ring ring;
     uint32_t slot;
     CHECK(ring.init(device, compute, compute, slots, Ring::Batch) == VK_SUCCESS);
-    ring.setBatchThreshold(UINT64_MAX);
-    CHECK(live_semaphores == int(2 * slots) && live_fences == int(slots + 1));
+    CHECK(live_semaphores == int(slots) && live_fences == int(slots));
     for (uint64_t i = 1; i <= 3 * slots + 1; ++i)
     {
         VkResult ret = ring.acquire(slot, 0);
@@ -656,12 +594,16 @@ static void test_shared_batch(uint32_t slots)
         CHECK(i <= slots || waited_consumed >= i - slots);
         CHECK(ring.submit(command(i, true), command(i, false)) == VK_SUCCESS);
         if (i == 2)
+        {
             CHECK(ring.drain(0) == VK_TIMEOUT && calls == 1 && queued == 2);
+            CHECK(ring.acquire(slot) == VK_ERROR_INITIALIZATION_FAILED);
+            CHECK(ring.drain() == VK_SUCCESS && calls == 1 && waited_consumed == 2);
+        }
     }
     CHECK(ring.drain(0) == VK_TIMEOUT);
     CHECK(ring.drain() == VK_SUCCESS && waited_consumed == 3 * slots + 1);
     // The first call drains two jobs. The remaining groups hold up to four.
-    CHECK(calls == 1 + (3 * slots - 1 + 3) / 4 && batches == 2 * calls);
+    CHECK(calls == 1 + (3 * slots - 1 + 3) / 4);
     CHECK(ring.acquire(slot) == VK_SUCCESS);
     CHECK(ring.submit(command(sent + 1, true), command(sent + 1, false)) == VK_SUCCESS);
     fail_submit = compute;
@@ -675,10 +617,8 @@ static void test_failed_tail()
     reset_counters();
     {
         Ring ring;
-        uint32_t slot;
         CHECK(ring.init(device, tx, compute, 2, Ring::PairCompute) == VK_SUCCESS);
-        for (int i = 0; i < 3; ++i)
-            CHECK(ring.acquire(slot) == VK_SUCCESS && ring.submit(cmd, cmd) == VK_SUCCESS);
+        submit(ring, 3);
         fail_submit = compute;
         CHECK(ring.drain(0) == VK_ERROR_OUT_OF_HOST_MEMORY);
         fail_submit = VK_NULL_HANDLE;
@@ -693,8 +633,7 @@ static void test_failed_wait()
     Ring ring;
     uint32_t slot;
     CHECK(ring.init(device, tx, compute, 2, Ring::Batch) == VK_SUCCESS);
-    for (int i = 0; i < 2; ++i)
-        CHECK(ring.acquire(slot) == VK_SUCCESS && ring.submit(cmd, cmd) == VK_SUCCESS);
+    submit(ring, 2);
 
     // Keep the fences pending across errors without repeating any submissions.
     wait_result = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -705,21 +644,28 @@ static void test_failed_wait()
     CHECK(waited_consumed == 2 && waited_ready == 2);
 }
 
-static void test_abandoned_drain(Ring::Mode mode)
+// Timeout retries must only wait, even when unused slots are available.
+static void test_drain_retry(Ring::Mode mode, VkQueue producer)
 {
-    reset_counters();
+    reset_counters(6, true);
     Ring ring;
     uint32_t slot;
-    CHECK(ring.init(device, tx, compute, 2, mode) == VK_SUCCESS);
-    for (int i = 0; i < 2; ++i)
-        CHECK(ring.acquire(slot) == VK_SUCCESS && ring.submit(cmd, cmd) == VK_SUCCESS);
+    CHECK(ring.init(device, producer, compute, depth, mode) == VK_SUCCESS);
+    for (uint64_t i = 1; i <= 4; ++i)
+    {
+        CHECK(ring.acquire(slot) == VK_SUCCESS);
+        CHECK(ring.submit(command(i, true), command(i, false)) == VK_SUCCESS);
+    }
+    // Cancel an empty reservation after the previous group was flushed.
+    CHECK(ring.acquire(slot) == VK_SUCCESS && slot == 4 && queued == 4);
     CHECK(ring.drain(0) == VK_TIMEOUT);
-    // Submit another job while the previous drain marker is still pending.
-    CHECK(ring.acquire(slot, 0) == VK_TIMEOUT);
-    CHECK(ring.acquire(slot) == VK_SUCCESS && slot == 0);
-    CHECK(waited_consumed == (mode == Ring::Batch ? 2u : 0u));
-    CHECK(ring.submit(cmd, cmd) == VK_SUCCESS);
-    CHECK(ring.drain() == VK_SUCCESS && waited_consumed == 3 && waited_ready == 3);
+    const uint32_t submitted = calls;
+    CHECK(ring.acquire(slot, 0) == VK_ERROR_INITIALIZATION_FAILED);
+    CHECK(ring.acquire(slot) == VK_ERROR_INITIALIZATION_FAILED);
+    CHECK(ring.submit(cmd, cmd) == VK_ERROR_INITIALIZATION_FAILED);
+    CHECK(ring.drain(0) == VK_TIMEOUT && calls == submitted);
+    CHECK(ring.drain(100) == VK_SUCCESS && calls == submitted && waited_consumed == 4);
+    CHECK(ring.acquire(slot, 0) == VK_SUCCESS && slot == 4);
 }
 
 static void test_external(Ring::Mode mode)
@@ -738,14 +684,18 @@ static void test_external(Ring::Mode mode)
 
     {
         Ring ring;
-        const VkSemaphore dup[2] = {ready[0], ready[0]};
-        const VkSemaphore cross_dup[2] = {released[0], ready[0]};
-        const VkSemaphore with_null[2] = {ready[0], VK_NULL_HANDLE};
-        CHECK(ring.initExternal(device, compute, 2, dup, released) != VK_SUCCESS);
-        CHECK(ring.initExternal(device, compute, 2, ready, cross_dup) != VK_SUCCESS);
-        CHECK(ring.initExternal(device, compute, 2, with_null, released) != VK_SUCCESS);
-        CHECK(ring.initExternal(device, compute, 2, ready, ready) != VK_SUCCESS);
-        CHECK(ring.initExternal(device, compute, 2, nullptr, released) != VK_SUCCESS);
+        if (mode == Ring::Immediate)
+        {
+            const VkSemaphore dup[2] = {ready[0], ready[0]};
+            const VkSemaphore cross_dup[2] = {released[0], ready[0]};
+            const VkSemaphore with_null[2] = {ready[0], VK_NULL_HANDLE};
+            CHECK(ring.initExternal(device, compute, 2, dup, released) != VK_SUCCESS);
+            CHECK(ring.initExternal(device, compute, 2, ready, cross_dup) != VK_SUCCESS);
+            CHECK(ring.initExternal(device, compute, 2, with_null, released) != VK_SUCCESS);
+            CHECK(ring.initExternal(device, compute, 2, ready, ready) != VK_SUCCESS);
+            CHECK(ring.initExternal(device, compute, 2, nullptr, released) != VK_SUCCESS);
+        }
+
         CHECK(ring.initExternal(device, compute, 2, ready, released, mode) == VK_SUCCESS);
         CHECK(ring.beginBatch(2) == VK_ERROR_INITIALIZATION_FAILED);
         CHECK(ring.init(device, tx, compute, 2) != VK_SUCCESS);
@@ -772,9 +722,10 @@ static void test_external(Ring::Mode mode)
             CHECK(ring.submit(nullptr, cmd) == VK_SUCCESS);
         }
         CHECK(ring.drain(0) == VK_TIMEOUT);
+        CHECK(ring.acquire(slot) == VK_ERROR_INITIALIZATION_FAILED);
         CHECK(ring.drain() == VK_SUCCESS && waited_consumed == 5 && !waited_ready);
         // Only Immediate needs a separate drain marker for five jobs.
-        CHECK(calls == (mode == Ring::Immediate ? 6u : 3u) && batches == 5);
+        CHECK(calls == (mode == Ring::Immediate ? 6u : 3u));
 
         CHECK(ring.acquire(slot) == VK_SUCCESS && slot == 1);
         const uint32_t ci = index_of(released[slot]);
@@ -839,9 +790,8 @@ static void test_failed_marker()
     reset_counters();
     {
         Ring ring;
-        uint32_t slot;
         CHECK(ring.init(device, tx, compute, 2) == VK_SUCCESS);
-        CHECK(ring.acquire(slot) == VK_SUCCESS && ring.submit(cmd, cmd) == VK_SUCCESS);
+        submit(ring, 1);
         fail_submit = compute;
     }
     fail_submit = VK_NULL_HANDLE;
@@ -849,26 +799,29 @@ static void test_failed_marker()
 }
 
 // Fail each allocation once, then reinitialize the same ring.
-static void test_failed_init(int slots)
+static void test_failed_init(int slots, VkQueue producer)
 {
     Ring ring;
-    for (fail_sem_at = 2 * slots - 1; fail_sem_at >= 0; --fail_sem_at)
+    const int nsem = producer == compute ? slots : 2 * slots;
+    const int nfence = producer == compute ? slots : slots + 1;
+    for (fail_sem_at = nsem - 1; fail_sem_at >= 0; --fail_sem_at)
     {
-        CHECK(ring.init(device, tx, compute, slots) == VK_ERROR_OUT_OF_HOST_MEMORY);
+        CHECK(ring.init(device, producer, compute, slots, Ring::Batch) == VK_ERROR_OUT_OF_HOST_MEMORY);
         CHECK(!live_fences && !live_semaphores);
     }
-    for (fail_fence_at = slots; fail_fence_at >= 0; --fail_fence_at)
+    for (fail_fence_at = nfence - 1; fail_fence_at >= 0; --fail_fence_at)
     {
-        CHECK(ring.init(device, tx, compute, slots) == VK_ERROR_OUT_OF_HOST_MEMORY);
+        CHECK(ring.init(device, producer, compute, slots, Ring::Batch) == VK_ERROR_OUT_OF_HOST_MEMORY);
         CHECK(!live_fences && !live_semaphores);
     }
-    CHECK(ring.init(device, tx, compute, slots) == VK_SUCCESS);
+    CHECK(ring.init(device, producer, compute, slots, Ring::Batch) == VK_SUCCESS);
 }
 
 int main()
 {
-    test_failed_init(2);
-    test_failed_init(6);
+    test_failed_init(2, tx);
+    test_failed_init(6, tx);
+    test_failed_init(4, compute);
     test_failed_marker();
     test_immediate();
     test_pairs();
@@ -876,8 +829,8 @@ int main()
     test_failed_pair(true);
     test_failed_tail();
     test_failed_wait();
-    test_abandoned_drain(Ring::Immediate);
-    test_abandoned_drain(Ring::Batch);
+    test_drain_retry(Ring::Immediate, tx);
+    test_drain_retry(Ring::Batch, compute);
 
     test_order(Ring::Immediate, 1, tx);
     test_order(Ring::PairCompute, 3, tx);
@@ -887,17 +840,16 @@ int main()
     test_batch();
     test_upload_fences();
     test_early_fences();
-    test_bound(2, tx);
-    test_bound(4, tx);
-    test_bound(6, tx);
-    test_bound(4, compute);
+    test_bound(2, tx, Ring::Batch);
+    test_bound(4, tx, Ring::Batch);
+    test_bound(4, tx, Ring::BatchEarly);
+    test_bound(6, tx, Ring::BatchEarly);
+    test_bound(4, compute, Ring::Batch);
+    test_bound(4, compute, Ring::BatchEarly);
     test_short_batch();
     test_failed_upload(false);
     test_failed_upload(true);
-    test_partial_batch(false);
-    test_partial_batch(true);
-    test_switch(compute);
-    test_switch(tx);
+    test_failed_marker_retry();
     test_shared_batch(4);
     test_shared_batch(6);
     test_failed_batch();
@@ -905,6 +857,7 @@ int main()
     test_external(Ring::Immediate);
     test_external(Ring::PairCompute);
     test_external(Ring::Batch);
+    test_external(Ring::BatchEarly);
     CHECK(!live_semaphores && !live_fences);
     return 0;
 }
