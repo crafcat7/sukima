@@ -13,15 +13,16 @@ target_link_libraries(sukima_vulkan PRIVATE sukima::sukima Vulkan::Vulkan)
 function(tile_test name)
     set(spv "${CMAKE_CURRENT_BINARY_DIR}/${name}.spv")
     add_custom_command(OUTPUT "${spv}"
-        COMMAND "${SUKIMA_GLSLANG}" -V --target-env vulkan1.1
+        COMMAND "${SUKIMA_GLSLANG}" -V --target-env vulkan1.0
                 "-I$<TARGET_PROPERTY:sukima::sukima,INTERFACE_INCLUDE_DIRECTORIES>"
                 ${ARGN} "${CMAKE_CURRENT_SOURCE_DIR}/tile.comp" -o "${spv}"
-        COMMAND "${SUKIMA_SPIRV_VAL}" --target-env vulkan1.1 "${spv}"
+        COMMAND "${SUKIMA_SPIRV_VAL}" --target-env vulkan1.0 "${spv}"
         DEPENDS tile.comp ../src/sukima.glsl
         VERBATIM)
     target_sources(sukima_vulkan PRIVATE "${spv}")
     add_test(NAME ${name} COMMAND sukima_vulkan "${spv}" ${name})
-    set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30
+        FAIL_REGULAR_EXPRESSION "Validation Error;SYNC-HAZARD-")
 endfunction()
 
 tile_test(tile)

@@ -1,4 +1,4 @@
-// Submit five different tiles through two slots, then check every output.
+// Submit different tiles through varying ring depths, then check every output.
 #include <vulkan/vulkan.hpp>
 #include <sukima.h>
 
@@ -26,7 +26,10 @@ static const SukimaTensor2D cases[] =
   {0, 25, 50, 50},
   {1, 3, 1, 8},
   {0, 0, 0, 0},
-  {3, 26, 50, 55}
+  {3, 26, 50, 55},
+  {0, 32, 64, 64},
+  {7, 13, 21, 23},
+  {13, 15, 71, 80}
 };
 
 static const uint32_t jobs = sizeof(cases) / sizeof(cases[0]);
@@ -44,13 +47,19 @@ static void check(VkResult result)
 static void replay(vk::Device device, vk::Queue copy, vk::Queue compute,
                    const std::vector<vk::CommandBuffer>& uploads,
                    const std::vector<vk::CommandBuffer>& work,
-                   uint32_t *data, Ring::Mode mode)
+                   uint32_t *data, Ring::Mode mode, uint32_t poll_job = jobs,
+                   bool bounded = false)
 {
   Ring ring;
-  check(ring.init(device, copy, compute, 2, mode));
+  const uint32_t depth = uint32_t(uploads.size());
+  check(ring.init(device, copy, compute, depth, mode));
+  if (bounded)
+    {
+      check(ring.beginBatch(jobs));
+    }
 
-  // Two staging slots, two device slots and a separate output per job.
-  uint32_t *out = data + 4 * words;
+  // One staging and device range per slot, a separate output per job.
+  uint32_t *out = data + 2 * depth * words;
   memset(out, 0xff, jobs * bytes);
   for (uint32_t job = 0; job < jobs; ++job)
     {
@@ -62,6 +71,11 @@ static void replay(vk::Device device, vk::Queue copy, vk::Queue compute,
         }
 
       check(ring.submit(uploads[slot], work[job]));
+      if (job == poll_job)
+        {
+          VkResult ret = ring.drain(0);
+          check(ret == VK_TIMEOUT ? ring.drain() : ret);
+        }
     }
 
   check(ring.drain());
@@ -90,20 +104,6 @@ static void replay(vk::Device device, vk::Queue copy, vk::Queue compute,
 static bool run(vk::PhysicalDevice gpu, const std::vector<uint32_t>& code,
                 bool split)
 {
-  if (gpu.getProperties().apiVersion < VK_API_VERSION_1_3)
-    {
-      return false;
-    }
-
-  auto features = gpu.getFeatures2<vk::PhysicalDeviceFeatures2,
-                                   vk::PhysicalDeviceVulkan12Features,
-                                   vk::PhysicalDeviceVulkan13Features>();
-  if (!features.get<vk::PhysicalDeviceVulkan12Features>().timelineSemaphore ||
-      !features.get<vk::PhysicalDeviceVulkan13Features>().synchronization2)
-    {
-      return false;
-    }
-
   const auto families = gpu.getQueueFamilyProperties();
   uint32_t compute = UINT32_MAX;
   uint32_t copy = UINT32_MAX;
@@ -130,17 +130,32 @@ static bool run(vk::PhysicalDevice gpu, const std::vector<uint32_t>& code,
   {
     {{}, compute, 1, &priority}, {{}, copy, 1, &priority}
   };
-  vk::PhysicalDeviceVulkan12Features f12;
-  vk::PhysicalDeviceVulkan13Features f13;
-  f12.setTimelineSemaphore(true).setPNext(&f13);
-  f13.setSynchronization2(true);
   vk::DeviceCreateInfo info({}, copy == UINT32_MAX ? 1 : 2, queues);
-  info.pNext = &f12;
 #ifdef SUKIMA_TEST_SPLIT
   vk::PhysicalDeviceShaderSplitBarrierFeaturesEXT barrier;
   const char *extension = VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME;
   if (split)
     {
+      if (gpu.getProperties().apiVersion < VK_API_VERSION_1_1)
+        {
+          return false;
+        }
+
+      bool found = false;
+      for (const auto& ext : gpu.enumerateDeviceExtensionProperties())
+        {
+          if (strcmp(ext.extensionName, extension) == 0)
+            {
+              found = true;
+              break;
+            }
+        }
+
+      if (!found)
+        {
+          return false;
+        }
+
       using Feature = vk::PhysicalDeviceShaderSplitBarrierFeaturesEXT;
       using Props = vk::PhysicalDeviceShaderSplitBarrierPropertiesEXT;
       auto support = gpu.getFeatures2<vk::PhysicalDeviceFeatures2, Feature>();
@@ -157,7 +172,7 @@ static bool run(vk::PhysicalDevice gpu, const std::vector<uint32_t>& code,
         }
 
       barrier.shaderSplitBarrier = true;
-      f13.pNext = &barrier;
+      info.pNext = &barrier;
       info.setEnabledExtensionCount(1).setPpEnabledExtensionNames(&extension);
     }
 #else
@@ -173,7 +188,8 @@ static bool run(vk::PhysicalDevice gpu, const std::vector<uint32_t>& code,
   const auto usage = vk::BufferUsageFlagBits::eStorageBuffer |
                      vk::BufferUsageFlagBits::eTransferSrc |
                      vk::BufferUsageFlagBits::eTransferDst;
-  vk::BufferCreateInfo buffer_info({}, (4 + jobs) * bytes, usage);
+  const uint32_t max_depth = 6;
+  vk::BufferCreateInfo buffer_info({}, (2 * max_depth + jobs) * bytes, usage);
   uint32_t indices[] = {compute, copy};
   if (copy != UINT32_MAX)
     {
@@ -225,48 +241,71 @@ static bool run(vk::PhysicalDevice gpu, const std::vector<uint32_t>& code,
   vk::PipelineShaderStageCreateInfo stage({}, shader, *module, "main");
   auto pipeline = device->createComputePipelineUnique({}, {{}, stage, *layout}).value;
 
-  auto commands = device->createCommandPoolUnique({{}, compute});
   const auto primary = vk::CommandBufferLevel::ePrimary;
-  auto work = device->allocateCommandBuffers({*commands, primary, jobs});
   const auto bind = vk::PipelineBindPoint::eCompute;
   vk::MemoryBarrier read(vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eHostRead);
-  for (uint32_t i = 0; i < jobs; ++i)
-    {
-      std::array<uint32_t, 2> offsets = {{(2 + i % 2) * bytes, (4 + i) * bytes}};
-      auto cmd = work[i];
-      cmd.begin(vk::CommandBufferBeginInfo{});
-      cmd.bindPipeline(bind, *pipeline);
-      cmd.bindDescriptorSets(bind, *layout, 0, set, offsets);
-      cmd.pushConstants(*layout, shader, 0, sizeof(SukimaTensor2D), &cases[i]);
-      cmd.dispatch(4, 3, 1);
-      cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-                          vk::PipelineStageFlagBits::eHost, {}, read, {}, {});
-      cmd.end();
-    }
-
   auto data = static_cast<uint32_t *>(device->mapMemory(*memory, 0, req.size));
-  for (uint32_t family : indices)
+  for (uint32_t depth : {2u, 3u, 4u, max_depth})
     {
-      if (family == UINT32_MAX)
+      auto commands = device->createCommandPoolUnique({{}, compute});
+      auto work = device->allocateCommandBuffers({*commands, primary, jobs});
+      for (uint32_t i = 0; i < jobs; ++i)
         {
-          continue;
+          const uint32_t src = depth + i % depth;
+          const uint32_t dst = 2 * depth + i;
+          std::array<uint32_t, 2> offsets = {{src * bytes, dst * bytes}};
+          auto cmd = work[i];
+          cmd.begin(vk::CommandBufferBeginInfo{});
+          cmd.bindPipeline(bind, *pipeline);
+          cmd.bindDescriptorSets(bind, *layout, 0, set, offsets);
+          cmd.pushConstants(*layout, shader, 0, sizeof(SukimaTensor2D), &cases[i]);
+          cmd.dispatch(4, 3, 1);
+          cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                              vk::PipelineStageFlagBits::eHost, {}, read, {}, {});
+          cmd.end();
         }
 
-      auto transfers = device->createCommandPoolUnique({{}, family});
-      auto uploads = device->allocateCommandBuffers({*transfers, primary, 2});
-      for (uint32_t i = 0; i < 2; ++i)
+      for (uint32_t family : indices)
         {
-          vk::BufferCopy region(i * bytes, (2 + i) * bytes, bytes);
-          uploads[i].begin(vk::CommandBufferBeginInfo{});
-          uploads[i].copyBuffer(*buffer, *buffer, region);
-          uploads[i].end();
-        }
+          if (family == UINT32_MAX)
+            {
+              continue;
+            }
 
-      auto producer = device->getQueue(family, 0);
-      replay(*device, producer, queue, uploads, work, data, Ring::Immediate);
-      replay(*device, producer, queue, uploads, work, data, Ring::PairCompute);
-      printf("%s  copy %u  compute %u  OK\n",
-             gpu.getProperties().deviceName.data(), family, compute);
+          auto transfers = device->createCommandPoolUnique({{}, family});
+          auto uploads = device->allocateCommandBuffers({*transfers, primary, depth});
+          for (uint32_t i = 0; i < depth; ++i)
+            {
+              vk::BufferCopy region(i * bytes, (depth + i) * bytes, bytes);
+              uploads[i].begin(vk::CommandBufferBeginInfo{});
+              uploads[i].copyBuffer(*buffer, *buffer, region);
+              uploads[i].end();
+            }
+
+          auto producer = device->getQueue(family, 0);
+          if (depth == 2)
+            {
+              replay(*device, producer, queue, uploads, work, data, Ring::Immediate);
+              // Drain after five jobs, then reuse the unpaired slot.
+              replay(*device, producer, queue, uploads, work, data, Ring::PairCompute, 4);
+            }
+
+          replay(*device, producer, queue, uploads, work, data, Ring::Batch);
+          if (depth >= 4)
+            {
+              replay(*device, producer, queue, uploads, work, data, Ring::BatchEarly, jobs, true);
+            }
+
+          // Finish a partial drain before wrapping to the same slots.
+          if (depth == 4)
+            {
+              replay(*device, producer, queue, uploads, work, data, Ring::Batch, 0);
+              replay(*device, producer, queue, uploads, work, data, Ring::BatchEarly, 1);
+            }
+
+          printf("%s  copy %u  compute %u  depth %u  OK\n",
+                 gpu.getProperties().deviceName.data(), family, compute, depth);
+        }
     }
 
   device->unmapMemory(*memory);
@@ -294,12 +333,14 @@ try
       throw std::runtime_error("Truncated SPIR-V file");
     }
 
-  vk::ApplicationInfo app("sukima", 1, nullptr, 0, VK_API_VERSION_1_3);
+  const bool split = strcmp(argv[2], "split") == 0;
+  vk::ApplicationInfo app("sukima", 1, nullptr, 0,
+                          split ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0);
   auto instance = vk::createInstanceUnique({{}, &app});
   bool tested = false;
   for (auto gpu : instance->enumeratePhysicalDevices())
     {
-      if (run(gpu, code, strcmp(argv[2], "split") == 0))
+      if (run(gpu, code, split))
         {
           tested = true;
         }
