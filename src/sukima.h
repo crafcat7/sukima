@@ -4,25 +4,20 @@
 #ifndef SUKIMA_H
 #define SUKIMA_H
 
-#include <vulkan/vulkan.h>
+#include <chrono>
 #include <new>
-
-#if defined(VK_VERSION_1_3) && !defined(SUKIMA_BINARY_ONLY)
-#  define SUKIMA_DETAIL_TIMELINE
-#endif
+#include <vulkan/vulkan.h>
 
 namespace sukima
 {
 
 // Single host producer. The caller owns commands, buffers and queues.
-// init and initExternal need Vulkan 1.3 timelines and synchronization2.
-// initBinary uses only Vulkan 1.0 synchronization.
+// Uses Vulkan 1.0 core semaphores, fences and queue submissions.
 
 class StageRing
 {
 public:
-  // Uploads always start immediately. PairCompute holds one consumer.
-  enum Mode : uint8_t { Immediate, PairCompute };
+  enum Mode : uint8_t { Immediate, PairCompute, Batch };
 
   StageRing() = default;
   StageRing(const StageRing&) = delete;
@@ -30,155 +25,148 @@ public:
 
   ~StageRing()
   {
-    if (device)
+    if (!device)
       {
-        VkResult ret = drain();
-        if (binary && ret != VK_SUCCESS && sent != drained)
+        return;
+      }
+
+    // A failed drain marker may leave consumers in flight. Only fall back
+    // to queue-wide waits on error. Never destroy unretired Vulkan objects.
+    bool safe = drain() == VK_SUCCESS;
+    if (!safe)
+      {
+        safe = idle(consumer) && (!producer || producer == consumer || idle(producer));
+      }
+
+    destroy(safe);
+  }
+
+  VkResult init(VkDevice dev, VkQueue copy, VkQueue compute,
+                uint32_t count, Mode mode = Immediate)
+  {
+    if (device || !dev || !copy || !compute || !validMode(mode, count))
+      {
+        return VK_ERROR_INITIALIZATION_FAILED;
+      }
+
+    return create(dev, copy, compute, count, mode, nullptr, nullptr);
+  }
+
+  // Borrows unsignaled binary semaphore pairs. Before submit(nullptr, work),
+  // the producer must wait on released[slot] on reuse (ticket > slots), then
+  // signal available[slot] after the write. Tickets start at one.
+  VkResult initExternal(VkDevice dev, VkQueue compute, uint32_t count,
+                        const VkSemaphore *available,
+                        const VkSemaphore *released,
+                        Mode mode = Immediate)
+  {
+    if (device || !dev || !compute || !validMode(mode, count) ||
+        !available || !released)
+      {
+        return VK_ERROR_INITIALIZATION_FAILED;
+      }
+
+    for (uint32_t i = 0; i < count; ++i)
+      {
+        if (!available[i] || !released[i] || available[i] == released[i])
           {
-            // Even the final fence submission can fail during teardown.
-            vkQueueWaitIdle(producer);
-            if (producer != consumer)
+            return VK_ERROR_INITIALIZATION_FAILED;
+          }
+
+        for (uint32_t j = 0; j < i; ++j)
+          {
+            if (available[i] == available[j] || available[i] == released[j] ||
+                released[i] == available[j] || released[i] == released[j])
               {
-                vkQueueWaitIdle(consumer);
+                return VK_ERROR_INITIALIZATION_FAILED;
               }
           }
       }
 
-    if (binary)
-      {
-        destroyBinary(device);
-      }
-    else if (producer)
-      {
-        vkDestroySemaphore(device, consumed, nullptr);
-        vkDestroySemaphore(device, ready, nullptr);
-      }
+    return create(dev, VK_NULL_HANDLE, compute, count, mode, available, released);
   }
 
-#ifdef SUKIMA_DETAIL_TIMELINE
-  VkResult init(VkDevice dev, VkQueue copy, VkQueue compute,
-                uint32_t slots, Mode mode = Immediate)
+  // For Batch with four or more internal slots, set the first slot's
+  // preparation threshold in nanoseconds before acquire().
+  // Zero always starts uploads early. UINT64_MAX always favors full batches.
+  void setBatchThreshold(uint64_t ns)
   {
-    if (device || !dev || !copy || !compute || !validMode(mode, slots))
+    threshold = ns;
+  }
+
+  // Optional upper bound for an internal Batch. Drain may finish it early.
+  // Slots that cannot be reused before drain need no release signal.
+  VkResult beginBatch(uint64_t count)
+  {
+    if (!device || !producer || !batch || acquired || limit ||
+        sent != retired || !count || count > UINT64_MAX - sent)
       {
         return VK_ERROR_INITIALIZATION_FAILED;
       }
 
-    VkSemaphoreTypeCreateInfo type = {};
-    VkSemaphoreCreateInfo info = {};
-    type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
-    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    info.pNext = &type;
-
-    VkSemaphore first;
-    VkResult ret = vkCreateSemaphore(dev, &info, nullptr, &first);
-    if (ret != VK_SUCCESS)
-      {
-        return ret;
-      }
-
-    ret = vkCreateSemaphore(dev, &info, nullptr, &consumed);
-    if (ret != VK_SUCCESS)
-      {
-        vkDestroySemaphore(dev, first, nullptr);
-        return ret;
-      }
-
-    device = dev;
-    producer = copy;
-    consumer = compute;
-    depth = slots;
-    policy = mode;
-    ready = first;
+    limit = sent + count;
     return VK_SUCCESS;
   }
 
-  // Borrow two zero-valued timelines. Before submit(nullptr, work), the
-  // producer must wait for released[t - slots] on reuse, then signal
-  // available[t] after the write. Tickets start at one.
-
-  VkResult initExternal(VkDevice dev, VkQueue compute, uint32_t slots,
-                        VkSemaphore available, VkSemaphore released,
-                        Mode mode = Immediate)
-  {
-    if (device || !dev || !compute || !validMode(mode, slots) ||
-        !available || !released || available == released)
-      {
-        return VK_ERROR_INITIALIZATION_FAILED;
-      }
-
-    device = dev;
-    consumer = compute;
-    depth = slots;
-    policy = mode;
-    ready = available;
-    consumed = released;
-    return VK_SUCCESS;
-  }
-#endif
-
-  // Each slot has its own GPU handshake and host upload fence.
-  VkResult initBinary(VkDevice dev, VkQueue copy, VkQueue compute,
-                      uint32_t slots, Mode mode = Immediate)
-  {
-    if (device || !dev || !copy || !compute || !validMode(mode, slots) ||
-        slots == UINT32_MAX)
-      {
-        return VK_ERROR_INITIALIZATION_FAILED;
-      }
-
-    depth = slots;
-    binary = new (std::nothrow) BinarySlot[depth]();
-    if (!binary)
-      {
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-      }
-    wait_fences = new (std::nothrow) VkFence[depth + 1];
-    if (!wait_fences)
-      {
-        delete[] binary;
-        binary = nullptr;
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-      }
-
-    VkResult ret = createBinary(dev);
-    if (ret != VK_SUCCESS)
-      {
-        destroyBinary(dev);
-        return ret;
-      }
-
-    device = dev;
-    producer = copy;
-    consumer = compute;
-    policy = mode;
-    return VK_SUCCESS;
-  }
-
-  // Only the staging range is reusable here. The consumer may still be
-  // reading the device slot. External producers handle their own reuse.
-
+  // Reserves a staging slot. The consumer may still be reading device memory.
   VkResult acquire(uint32_t& slot, uint64_t timeout = UINT64_MAX)
   {
-    // A gap without a held consumer means a previous submit failed.
+    // A gap without buffered work means a previous submission failed.
     if (!device || acquired || sent == UINT64_MAX ||
-        (sent != queued && !held_work))
+        (limit && sent == limit) || (sent != queued && !pending))
       {
         return VK_ERROR_INITIALIZATION_FAILED;
       }
 
-    const uint32_t next = uint32_t(sent % depth);
-    const bool pending = binary ? binary[next].pending
-                                : producer && sent - drained >= depth;
-    if (drain_pending || pending)
+    // Defer a full batch until the next reservation so drain can attach
+    // its fence to the last real submission, including an even tail.
+    if (pending == width)
       {
-        // Complete a timed-out drain before starting another group.
-        VkResult ret = drain_pending ? drain(timeout) : waitUpload(next, timeout);
+        VkResult ret = flush(VK_NULL_HANDLE);
         if (ret != VK_SUCCESS)
           {
             return ret;
           }
+
+        // Start one consumer early, then group the rest. The final
+        // group can use all four entries when the bound is known.
+        if (adaptive && producer != consumer && width < kBatch)
+          {
+            width = limit && limit - sent <= kBatch ? kBatch : kBatch - 1;
+          }
+      }
+
+    Slot& s = slots[next];
+    if (next == unfenced)
+      {
+        // A partial group has no upload fence. Its consumer waits on
+        // every upload, so a timed-out drain still protects the group.
+        VkResult ret = vkWaitForFences(device, 1, &drain_fence, VK_TRUE, timeout);
+        if (ret != VK_SUCCESS)
+          {
+            return ret;
+          }
+
+        unfenced = UINT32_MAX;
+      }
+    else if (s.busy)
+      {
+        // After a timed-out drain the tail may have only a host fence.
+        // Leave that fence intact for the next drain.
+        const VkFence fences[] = {s.done, drain_fence};
+        const bool tail = target && !s.released;
+        VkResult ret = wait(fences, tail ? 2 : 1, timeout, tail);
+        if (ret != VK_SUCCESS)
+          {
+            return ret;
+          }
+
+        s.busy = false;
+      }
+
+    if (adaptive && sent == retired && threshold && threshold != UINT64_MAX)
+      {
+        start = Clock::now();
       }
 
     slot = next;
@@ -193,39 +181,67 @@ public:
         return VK_ERROR_INITIALIZATION_FAILED;
       }
 
-    if (producer)
+    // Keep the schedule stable until drain retires all work.
+    if (adaptive && sent == retired)
       {
-        VkResult ret = post(Upload, upload);
+        uint64_t elapsed = 0;
+        if (threshold && threshold != UINT64_MAX)
+          {
+            elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                Clock::now() - start).count();
+          }
+
+        const bool shared = producer == consumer;
+        const bool early = elapsed >= threshold;
+        grouped = shared && !early;
+        if (shared)
+          {
+            width = early ? 2 : kBatch;
+          }
+        else
+          {
+            // Separate queues group only the host waits.
+            width = early ? 1 : kBatch;
+            split = early ? 0 : 2;
+            if (depth == kBatch)
+              {
+                split = early ? 1 : 3;
+              }
+          }
+      }
+
+    // Hold the fourth upload until we know whether its consumers will
+    // carry the drain fence. Each upload still has its own ready signal.
+    if (grouped || holdLast(pending + 1))
+      {
+        uploads[pending] = upload;
+      }
+    else if (producer)
+      {
+        VkResult ret = post(next, upload);
         if (ret != VK_SUCCESS)
           {
             return ret;
           }
       }
-    else
+
+    ++sent;
+    if (++next == depth)
       {
-        // The external producer has already queued this signal.
-        ++sent;
+        next = 0;
       }
 
     acquired = false;
-    if (policy == Immediate)
+    jobs[pending++] = work;
+    if (!batch && pending == width)
       {
-        return post(Compute, work);
+        return flush(VK_NULL_HANDLE);
       }
 
-    if (!held_work)
-      {
-        held_work = work;
-        return VK_SUCCESS;
-      }
-
-    const VkCommandBuffer first = held_work;
-    held_work = VK_NULL_HANDLE;
-    return post(Compute, first, work);
+    return VK_SUCCESS;
   }
 
-  // Cancel a reservation, flush an odd tail once and retire real signals.
-
+  // Cancels the reservation, flushes buffered jobs and waits for completion.
   VkResult drain(uint64_t timeout = UINT64_MAX)
   {
     if (!device)
@@ -234,308 +250,402 @@ public:
       }
 
     acquired = false;
-    if (sent == drained)
+    if (sent == retired)
       {
+        limit = 0;
         return VK_SUCCESS;
       }
 
     VkResult tail = VK_SUCCESS;
-    if (held_work)
+    if (pending)
       {
-        tail = post(Compute, held_work);
-        held_work = VK_NULL_HANDLE;
+        const VkFence fence = grouped || target ? VK_NULL_HANDLE : drain_fence;
+        tail = flush(fence);
+        if (tail == VK_SUCCESS && fence)
+          {
+            target = queued;
+          }
       }
 
-    // A failed consumer leaves an upload that must also be retired.
-    VkResult ret = waitAll(timeout);
-    if (ret == VK_SUCCESS)
+    // A failed consumer submission leaves a partial upload group without
+    // its drain fence. Mark just the producer queue, retrying on failure.
+    if (unfenced != UINT32_MAX && !target)
       {
-        drained = sent;
+        Slot& first = slots[unfenced];
+        VkResult mark = vkQueueSubmit(producer, 0, nullptr, first.done);
+        if (mark != VK_SUCCESS)
+          {
+            return tail == VK_SUCCESS ? mark : tail;
+          }
+
+        first.busy = true;
+        unfenced = UINT32_MAX;
       }
 
-    return tail == VK_SUCCESS ? ret : tail;
+    // Retire a prior timed-out drain marker before covering newer consumers.
+    if (target && target < queued)
+      {
+        const bool finite = timeout && timeout != UINT64_MAX;
+        const auto before = finite ? Clock::now() : Clock::time_point();
+        VkResult old = wait(&drain_fence, 1, timeout);
+        if (old != VK_SUCCESS)
+          {
+            return tail == VK_SUCCESS ? old : tail;
+          }
+
+        retired = target;
+        target = 0;
+        unfenced = UINT32_MAX;
+        if (finite)
+          {
+            const uint64_t elapsed = std::chrono::duration_cast<
+                std::chrono::nanoseconds>(Clock::now() - before).count();
+            timeout = elapsed < timeout ? timeout - elapsed : 0;
+          }
+      }
+
+    if (!grouped && queued > retired && !target)
+      {
+        VkResult mark = vkQueueSubmit(consumer, 0, nullptr, drain_fence);
+        if (mark == VK_SUCCESS)
+          {
+            target = queued;
+          }
+        else if (tail == VK_SUCCESS)
+          {
+            tail = mark;
+          }
+      }
+
+    VkFence local[kBatch + 1];
+    VkFence *fences = waits ? waits : local;
+    uint32_t count = 0;
+    if (target)
+      {
+        fences[count++] = drain_fence;
+      }
+
+    const uint32_t nslots = producer ? depth : 0;
+    for (uint32_t i = 0; i < nslots; ++i)
+      {
+        if (slots[i].busy)
+          {
+            fences[count++] = slots[i].done;
+          }
+      }
+
+    VkResult ret = count ? wait(fences, count, timeout) : VK_SUCCESS;
+    if (ret != VK_SUCCESS)
+      {
+        return tail == VK_SUCCESS ? ret : tail;
+      }
+
+    if (grouped || target)
+      {
+        retired = queued;
+        limit = 0;
+        target = 0;
+        unfenced = UINT32_MAX;
+      }
+
+    for (uint32_t i = 0; i < nslots; ++i)
+      {
+        slots[i].busy = false;
+      }
+
+    return tail;
   }
 
 private:
-  enum QueueRole { Upload, Compute };
+  using Clock = std::chrono::steady_clock;
 
-  struct BinarySlot
+  struct Slot
   {
-    VkSemaphore ready;
-    VkSemaphore consumed;
-    VkFence uploaded;
-    bool pending;
+    VkSemaphore ready = VK_NULL_HANDLE;
+    VkSemaphore consumed = VK_NULL_HANDLE;
+    VkFence done = VK_NULL_HANDLE;
+    bool busy = false;
+    bool released = false;  // The next upload must wait on consumed.
   };
 
-  static bool validMode(Mode mode, uint32_t slots)
+  static constexpr uint8_t kBatch = 4;
+
+  static bool validMode(Mode mode, uint32_t count)
   {
-    return (mode == Immediate && slots >= 1) ||
-           (mode == PairCompute && slots >= 2);
+    return (mode == Immediate && count >= 1) ||
+           ((mode == PairCompute || mode == Batch) && count >= 2);
   }
 
-  VkResult createBinary(VkDevice dev)
+  static bool idle(VkQueue queue)
   {
-    VkSemaphoreCreateInfo sem = {};
-    sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    VkResult ret = vkQueueWaitIdle(queue);
+    return ret == VK_SUCCESS || ret == VK_ERROR_DEVICE_LOST;
+  }
+
+  void destroy(bool safe)
+  {
+    if (safe)
+      {
+        vkDestroyFence(device, drain_fence, nullptr);
+        const uint32_t nslots = producer ? depth : 0;
+        for (uint32_t i = 0; i < nslots; ++i)
+          {
+            vkDestroyFence(device, slots[i].done, nullptr);
+            vkDestroySemaphore(device, slots[i].consumed, nullptr);
+            vkDestroySemaphore(device, slots[i].ready, nullptr);
+          }
+      }
+
+    if (slots != storage)
+      {
+        delete[] slots;
+      }
+
+    delete[] waits;
+    waits = nullptr;
+    device = VK_NULL_HANDLE;
+    depth = 0;
+  }
+
+  VkResult create(VkDevice dev, VkQueue copy, VkQueue compute,
+                  uint32_t count, Mode mode, const VkSemaphore *available,
+                  const VkSemaphore *released)
+  {
+    if (copy && count == UINT32_MAX)
+      {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+
     VkFenceCreateInfo fence = {};
     fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-
-    // Only keep handles from successful calls for partial cleanup.
-    for (uint32_t i = 0; i < depth; ++i)
+    VkResult ret = vkCreateFence(dev, &fence, nullptr, &drain_fence);
+    if (ret != VK_SUCCESS)
       {
-        VkSemaphore handle;
-        VkResult ret = vkCreateSemaphore(dev, &sem, nullptr, &handle);
-        if (ret != VK_SUCCESS)
-          {
-            return ret;
-          }
-        binary[i].ready = handle;
-
-        ret = vkCreateSemaphore(dev, &sem, nullptr, &handle);
-        if (ret != VK_SUCCESS)
-          {
-            return ret;
-          }
-        binary[i].consumed = handle;
-
-        VkFence uploaded;
-        ret = vkCreateFence(dev, &fence, nullptr, &uploaded);
-        if (ret != VK_SUCCESS)
-          {
-            return ret;
-          }
-        binary[i].uploaded = uploaded;
+        return ret;
       }
 
-    VkFence done;
-    VkResult ret = vkCreateFence(dev, &fence, nullptr, &done);
-    if (ret == VK_SUCCESS)
+    device = dev;
+    producer = copy;
+    consumer = compute;
+    batch = mode == Batch;
+    adaptive = batch && copy && count >= kBatch;
+    width = count < kBatch ? uint8_t(count) : kBatch;
+    if (!batch)
       {
-        drain_fence = done;
+        width = mode == Immediate ? 1 : 2;
       }
+
+    slots = storage;
+    if (count > kBatch)
+      {
+        slots = new (std::nothrow) Slot[count];
+        waits = copy ? new (std::nothrow) VkFence[count + 1] : nullptr;
+        if (!slots || (copy && !waits))
+          {
+            ret = VK_ERROR_OUT_OF_HOST_MEMORY;
+          }
+      }
+
+    // Only complete slots enter [0, depth). Never inspect a failed output.
+    VkSemaphoreCreateInfo sem = {};
+    sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    for (; ret == VK_SUCCESS && depth < count; ++depth)
+      {
+        Slot& s = slots[depth];
+        if (!copy)
+          {
+            s.ready = available[depth];
+            s.consumed = released[depth];
+            continue;
+          }
+
+        ret = vkCreateSemaphore(dev, &sem, nullptr, &s.ready);
+        if (ret != VK_SUCCESS)
+          {
+            break;
+          }
+
+        ret = vkCreateSemaphore(dev, &sem, nullptr, &s.consumed);
+        if (ret != VK_SUCCESS)
+          {
+            vkDestroySemaphore(dev, s.ready, nullptr);
+            break;
+          }
+
+        ret = vkCreateFence(dev, &fence, nullptr, &s.done);
+        if (ret != VK_SUCCESS)
+          {
+            vkDestroySemaphore(dev, s.consumed, nullptr);
+            vkDestroySemaphore(dev, s.ready, nullptr);
+            break;
+          }
+      }
+
+    if (ret != VK_SUCCESS)
+      {
+        destroy(true);
+      }
+
     return ret;
   }
 
-  void destroyBinary(VkDevice dev)
+  VkResult wait(const VkFence *fences, uint32_t count, uint64_t timeout,
+                bool keep_last = false) const
   {
-    vkDestroyFence(dev, drain_fence, nullptr);
-    for (uint32_t i = 0; i < depth; ++i)
-      {
-        vkDestroyFence(dev, binary[i].uploaded, nullptr);
-        vkDestroySemaphore(dev, binary[i].consumed, nullptr);
-        vkDestroySemaphore(dev, binary[i].ready, nullptr);
-      }
-    delete[] binary;
-    delete[] wait_fences;
-    binary = nullptr;
-    wait_fences = nullptr;
+    VkResult ret = vkWaitForFences(device, count, fences, VK_TRUE, timeout);
+    return ret == VK_SUCCESS ? vkResetFences(device, count - keep_last, fences) : ret;
   }
 
-  VkResult waitUpload(uint32_t next, uint64_t timeout)
+  static VkSubmitInfo submitInfo(const VkCommandBuffer *cmd,
+                                 const VkSemaphore *wait,
+                                 const VkSemaphore *signal,
+                                 uint32_t count = 1)
   {
-#ifdef SUKIMA_DETAIL_TIMELINE
-    if (!binary)
+    static const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    info.waitSemaphoreCount = wait ? 1 : 0;
+    info.pWaitSemaphores = wait;
+    info.pWaitDstStageMask = &stage;
+    info.commandBufferCount = count;
+    info.pCommandBuffers = cmd;
+    info.signalSemaphoreCount = signal ? 1 : 0;
+    info.pSignalSemaphores = signal;
+    return info;
+  }
+
+  bool holdLast(uint32_t count) const
+  {
+    return split == 3 && count == kBatch && !target;
+  }
+
+  VkResult post(uint32_t index, VkCommandBuffer upload, bool mark = true)
+  {
+    // A pending drain owns its unfenced range. Otherwise, once all
+    // remaining uploads fit in the ring, drain covers staging reuse.
+    const bool combine = (split || limit) && !target;
+    if (combine && limit && limit - queued <= depth)
       {
-        const uint64_t old = sent + 1 - depth;
-        return wait(&ready, &old, 1, timeout);
+        mark = false;
       }
-#endif
-    BinarySlot& slot = binary[next];
-    VkResult ret = vkWaitForFences(device, 1, &slot.uploaded, VK_TRUE, timeout);
+    else if (combine && split && pending < kBatch)
+      {
+        // Early groups retire the first pair together.
+        mark = split == 1 ? width == 1 || pending != 0
+                          : sent - retired + 1 == split || pending + 1 == kBatch;
+      }
+
+    const uint32_t first = combine && unfenced != UINT32_MAX ? unfenced : index;
+    Slot& s = slots[index];
+    const VkSemaphore *wait = s.released ? &s.consumed : nullptr;
+    VkSubmitInfo info = submitInfo(&upload, wait, &s.ready);
+    VkFence fence = mark ? slots[first].done : VK_NULL_HANDLE;
+    VkResult ret = vkQueueSubmit(producer, 1, &info, fence);
     if (ret == VK_SUCCESS)
       {
-        slot.pending = false;
+        slots[first].busy = mark;
+        if (combine)
+          {
+            unfenced = mark ? UINT32_MAX : first;
+          }
       }
+
     return ret;
   }
 
-  VkResult waitAll(uint64_t timeout)
+  VkResult flush(VkFence fence)
   {
-#ifdef SUKIMA_DETAIL_TIMELINE
-    if (!binary)
+    if (holdLast(pending))
       {
-        const VkSemaphore semaphores[] = {consumed, ready};
-        const uint64_t values[] = {queued, sent};
-        return wait(semaphores, values, sent == queued ? 1 : 2, timeout);
-      }
-#endif
-    // A single fence covers the consumer queue, including paired batches.
-    // Leave consumed signaled for the next lap, even across drains.
-    if (queued > drained && !drain_pending)
-      {
-        VkResult ret = vkResetFences(device, 1, &drain_fence);
+        // A terminal consumer waits on this upload and signals the host.
+        const uint32_t last = next ? next - 1 : depth - 1;
+        VkResult ret = post(last, uploads[kBatch - 1], !fence);
         if (ret != VK_SUCCESS)
           {
+            pending = 0;
             return ret;
           }
-        ret = vkQueueSubmit(consumer, 0, nullptr, drain_fence);
-        if (ret != VK_SUCCESS)
-          {
-            return ret;
-          }
-        drain_pending = true;
       }
 
-    // Wait once so all fences share the caller's timeout. A failed upload
-    // may have reset its fence without submitting it.
-    uint32_t count = 0;
-    if (drain_pending)
+    uint32_t slot = next >= pending ? next - pending : depth - (pending - next);
+    VkSubmitInfo info[kBatch];
+    uint32_t count = pending;
+    if (grouped)
       {
-        wait_fences[count++] = drain_fence;
-      }
-    for (uint32_t i = 0; i < depth; ++i)
-      {
-        if (binary[i].pending)
-          {
-            wait_fences[count++] = binary[i].uploaded;
-          }
-      }
-
-    VkResult ret = vkWaitForFences(device, count, wait_fences, VK_TRUE, timeout);
-    if (ret == VK_SUCCESS)
-      {
-        drain_pending = false;
-        for (uint32_t i = 0; i < depth; ++i)
-          {
-            binary[i].pending = false;
-          }
-      }
-    return ret;
-  }
-
-  // Deduce one or two records without reserving a pair for every upload.
-  template<typename... Buffers>
-  VkResult post(QueueRole role, Buffers... buffers)
-  {
-    constexpr uint32_t count = sizeof...(buffers);
-    const VkCommandBuffer handles[] = {buffers...};
-    const bool copy = role == Upload;
-    uint64_t& submitted = copy ? sent : queued;
-    VkResult ret;
-#ifdef SUKIMA_DETAIL_TIMELINE
-    if (!binary)
-      {
-        ret = postTimeline<count>(copy, submitted, handles);
+        // Slots are reacquired in order. The first slot's fence protects
+        // both the staging and device ranges of the entire group.
+        Slot& first = slots[slot];
+        info[0] = submitInfo(uploads, nullptr, &first.ready, pending);
+        info[1] = submitInfo(jobs, &first.ready, nullptr, pending);
+        count = 2;
+        fence = first.done;
       }
     else
-#endif
       {
-        ret = postBinary<count>(copy, submitted, handles);
-      }
-    if (ret == VK_SUCCESS)
-      {
-        submitted += count;
-      }
-    return ret;
-  }
-
-  template<uint32_t count>
-  VkResult postBinary(bool copy, uint64_t submitted,
-                      const VkCommandBuffer *handles)
-  {
-    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    VkSubmitInfo info[count] = {};
-    for (uint32_t i = 0; i < count; ++i)
-      {
-        const uint64_t index = submitted + i;
-        const BinarySlot& slot = binary[index % depth];
-        info[i].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        info[i].waitSemaphoreCount = !copy || index >= depth ? 1 : 0;
-        info[i].pWaitSemaphores = copy ? &slot.consumed : &slot.ready;
-        info[i].pWaitDstStageMask = &stage;
-        info[i].commandBufferCount = 1;
-        info[i].pCommandBuffers = &handles[i];
-        info[i].signalSemaphoreCount = 1;
-        info[i].pSignalSemaphores = copy ? &slot.ready : &slot.consumed;
-      }
-
-    if (!copy)
-      {
-        return vkQueueSubmit(consumer, count, info, VK_NULL_HANDLE);
-      }
-
-    BinarySlot& slot = binary[submitted % depth];
-    VkResult ret = vkResetFences(device, 1, &slot.uploaded);
-    if (ret == VK_SUCCESS)
-      {
-        ret = vkQueueSubmit(producer, count, info, slot.uploaded);
-        slot.pending = ret == VK_SUCCESS;
-      }
-    return ret;
-  }
-
-#ifdef SUKIMA_DETAIL_TIMELINE
-  VkResult wait(const VkSemaphore *semaphores, const uint64_t *values,
-                uint32_t count, uint64_t timeout) const
-  {
-    VkSemaphoreWaitInfo info = {};
-    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-    info.semaphoreCount = count;
-    info.pSemaphores = semaphores;
-    info.pValues = values;
-    return vkWaitSemaphores(device, &info, timeout);
-  }
-
-  template<uint32_t count>
-  VkResult postTimeline(bool copy, uint64_t submitted,
-                        const VkCommandBuffer *handles)
-  {
-    VkCommandBufferSubmitInfo commands[count] = {};
-    VkSemaphoreSubmitInfo waits[count] = {};
-    VkSemaphoreSubmitInfo signals[count] = {};
-    VkSubmitInfo2 info[count] = {};
-
-    for (uint32_t i = 0; i < count; ++i)
-      {
-        const uint64_t ticket = submitted + i + 1;
-        commands[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-        commands[i].commandBuffer = handles[i];
-
-        signals[i].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-        signals[i].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        signals[i].semaphore = copy ? ready : consumed;
-        signals[i].value = ticket;
-
-        waits[i] = signals[i];
-        waits[i].semaphore = copy ? consumed : ready;
-        if (copy)
+        // External producers always need a release. An internal batch
+        // needs one only for slots that can be overwritten before drain.
+        const bool last = fence && producer && batch;
+        uint64_t releases = last ? 0 : pending;
+        if (limit && !last)
           {
-            waits[i].value = ticket > depth ? ticket - depth : 0;
+            const uint64_t left = limit - queued;
+            releases = left > depth ? left - depth : 0;
           }
 
-        info[i].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-        info[i].waitSemaphoreInfoCount = waits[i].value ? 1 : 0;
-        info[i].pWaitSemaphoreInfos = &waits[i];
-        info[i].commandBufferInfoCount = 1;
-        info[i].pCommandBufferInfos = &commands[i];
-        info[i].signalSemaphoreInfoCount = 1;
-        info[i].pSignalSemaphoreInfos = &signals[i];
+        for (uint32_t i = 0; i < pending; ++i)
+          {
+            Slot& s = slots[slot];
+            s.released = i < releases;
+            info[i] = submitInfo(&jobs[i], &s.ready, s.released ? &s.consumed : nullptr);
+            if (++slot == depth)
+              {
+                slot = 0;
+              }
+          }
       }
 
-    return vkQueueSubmit2(copy ? producer : consumer, count, info, VK_NULL_HANDLE);
+    VkResult ret = vkQueueSubmit(consumer, count, info, fence);
+    if (ret == VK_SUCCESS)
+      {
+        queued = sent;
+        if (grouped)
+          {
+            slots[slot].busy = true;
+          }
+      }
+
+    pending = 0;
+    return ret;
   }
-#endif
 
   VkDevice device = VK_NULL_HANDLE;
   VkQueue producer = VK_NULL_HANDLE;
   VkQueue consumer = VK_NULL_HANDLE;
-  VkSemaphore ready = VK_NULL_HANDLE;
-  VkSemaphore consumed = VK_NULL_HANDLE;
-  BinarySlot *binary = nullptr;
-  VkFence *wait_fences = nullptr; // Scratch space for one wait-all call.
+  Slot storage[kBatch];
+  Slot *slots = nullptr;
+  VkFence *waits = nullptr;
   VkFence drain_fence = VK_NULL_HANDLE;
-  VkCommandBuffer held_work = VK_NULL_HANDLE;
-  uint64_t sent = 0;     // Last upload ticket, including external signals.
-  uint64_t queued = 0;   // Last consumer ticket submitted successfully.
-  uint64_t drained = 0;  // Last upload covered by a completed drain.
+  VkCommandBuffer uploads[kBatch];
+  VkCommandBuffer jobs[kBatch];
+  uint64_t sent = 0;           // Last accepted ticket, including buffered work.
+  uint64_t queued = 0;         // Last consumer ticket submitted successfully.
+  uint64_t retired = 0;        // Last consumer ticket completed by drain.
+  uint64_t limit = 0;          // Last allowed ticket, or zero for an open stream.
+  uint64_t target = 0;         // Consumer ticket covered by pending drain_fence.
+  uint64_t threshold = 16000;  // Host fill time in nanoseconds.
+  Clock::time_point start;
   uint32_t depth = 0;
-  Mode policy = Immediate;
+  uint32_t next = 0;
+  uint32_t pending = 0;
+  uint32_t unfenced = UINT32_MAX;  // First upload still needing a fence.
+  uint8_t width = kBatch;  // Consumers per submission.
+  uint8_t split = 0;  // First fence span, or zero for individual fences.
+  bool batch = false;
+  bool adaptive = false;
   bool acquired = false;
-  bool drain_pending = false;
+  bool grouped = false;
 };
 
-} // namespace sukima
+}  // namespace sukima
 
-#undef SUKIMA_DETAIL_TIMELINE
-
-#endif
+#endif  // SUKIMA_H

@@ -5,7 +5,7 @@ prefetching tiles in compute shaders. Use either header independently.
 
 | Header | Operation | Requirements |
 | --- | --- | --- |
-| [sukima.h](src/sukima.h) | Schedule uploads and consumers | C++11, Vulkan 1.3 with `timelineSemaphore` and `synchronization2`, or Vulkan 1.0 with `initBinary` |
+| [sukima.h](src/sukima.h) | Schedule uploads and consumers with binary semaphores and fences | C++11, Vulkan 1.0 |
 | [sukima.glsl](src/sukima.glsl) | Prefetch a 2D tile and publish it to shared memory | GLSL compute shader |
 
 ## Use in another project
@@ -43,6 +43,8 @@ target_link_libraries(app PRIVATE sukima::sukima Vulkan::Vulkan)
 Both forms expose the same `sukima::sukima` interface target. It supplies
 the include directory and C++11 requirement. Applications with their own
 Vulkan loader can keep their existing Vulkan headers and dispatch setup.
+With `VK_NO_PROTOTYPES`, provide the Vulkan 1.0 semaphore and fence
+functions, `vkQueueSubmit` and `vkQueueWaitIdle` for error recovery.
 
 ## Shader includes
 
@@ -69,9 +71,9 @@ See the [complete shader, layout hooks and pipeline](docs/shader.md).
 
 ## Host uploads
 
-The application supplies queues, buffers and recorded commands. The default
-`init` creates two timeline semaphores. Serialize host access to the ring
-and queues.
+The application supplies queues, buffers and recorded commands. The ring
+owns binary semaphores and fences. Serialize host access to the ring and
+queues.
 
 ```cpp
 #include <sukima.h>
@@ -103,17 +105,6 @@ VkResult stream(VkDevice device, VkQueue transfer, VkQueue compute,
 }
 ```
 
-For devices without timeline semaphores or synchronization2, replace the
-initialization line with
-
-```cpp
-VkResult ret = ring.initBinary(device, transfer, compute, 2);
-```
-
-This uses Vulkan 1.0 binary semaphores and fences. Both submission modes
-work with the same `acquire`, `submit` and `drain` calls. For older loaders,
-see [binary synchronization](docs/sukima.md#binary-synchronization).
-
 Each `work[i]` reads device slot `i % 2`. After `acquire`, the CPU can reuse
 the staging range and upload command. The transfer queue waits for the
 previous consumer before overwriting the device slot. Keep consumer
@@ -123,14 +114,24 @@ drains outstanding work on an early return.
 Start with `Immediate` (the default) and one or more slots. To use one
 queue, pass the same handle for transfer and compute. With at least two
 slots, `PairCompute` submits each upload immediately and groups two
-consumers per call. Call `drain()` to flush a final unpaired consumer.
+consumers per call.
+
+For mixed upload sizes, try `sukima::StageRing::Batch` with four slots.
+A slow first host fill starts consumers sooner. A fast fill allows groups
+of four. Separate queues keep per-slot synchronization. Call `drain()`
+before waiting for a buffered group, even when it fills all slots.
+
+If you know the [batch length](docs/sukima.md#known-batch-length), call
+`ring.beginBatch(count)` before the first `acquire` and check its return
+value. Count one job per `submit`. The ring can skip release signals for
+slots that cannot be reused before `drain`.
 
 See [slot lifetime and external producers](docs/sukima.md#stage-ring)
 and [how to choose a submission mode](docs/sukima.md#submission-modes).
 
 ## Validation
 
-Tests are opt-in. With a Vulkan 1.3 or newer SDK, `glslangValidator` and `spirv-val`
+Tests are opt-in. With a Vulkan SDK, `glslangValidator` and `spirv-val`
 available, run
 
 ```sh
@@ -141,10 +142,9 @@ ctest --test-dir build-test -C Release --output-on-failure
 
 [ring.cpp](test/ring.cpp) checks ticket order, timeouts, failed submissions
 and external producers using simulated Vulkan calls. [vulkan.cpp](test/vulkan.cpp)
-runs both submission modes with [tile.comp](test/tile.comp), checking every
+runs all three submission modes with [tile.comp](test/tile.comp), checking every
 word against a CPU reference. It uses a shared queue and a separate transfer
-queue when available. The `tile_binary` and `layout_binary` tests build a
-separate Vulkan 1.0 executable without timeline or synchronization2 support.
+queue when available.
 
 Add `-DSUKIMA_TEST_SPLIT=ON` to test `VK_EXT_shader_split_barrier` on
 supported devices. Set `SUKIMA_GLSLANG` and `SUKIMA_SPIRV_VAL` to the

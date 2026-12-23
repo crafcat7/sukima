@@ -1,8 +1,8 @@
 # Workgroup tile copies
 
 Copy [sukima.glsl](../src/sukima.glsl) into your shader include path.
-The default path needs no host library or extra device features. All barriers
-are explicit.
+The default path targets Vulkan 1.0 (SPIR-V 1.0) and needs no host library or
+extra device features. All barriers are explicit.
 
 This example transposes a row-major float matrix into a separate, tightly
 packed buffer. Dispatch `ceil(cols / 8)` by `ceil(rows / 8)` workgroups.
